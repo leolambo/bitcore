@@ -122,16 +122,22 @@ describe('WalletStats Backfiller', function() {
   });
 
   describe('persistBackfill', () => {
-    const makeBackfillDeps = () => {
+    const makeBackfillDeps = (over: any = {}) => {
       const updateOne = sandbox.stub().resolves();
       const bulkWrite = sandbox.stub().resolves();
       const deleteMany = sandbox.stub().resolves();
+      const lock = {
+        acquire: over.acquire ?? sandbox.stub().resolves(true),
+        renew: over.renew ?? sandbox.stub().resolves(true),
+        release: sandbox.stub().resolves()
+      };
       const service = backfiller({
-        walletStatsModel: { collection: { updateOne } },
+        walletStatsModel: { collection: { updateOne, findOne: over.findOne ?? sandbox.stub().resolves(null) } },
         walletStatsWalletModel: { collection: { bulkWrite, deleteMany } },
+        walletStatsLockModel: lock,
         configService: { for: () => ({}), isDisabled: () => false }
       } as any);
-      return { service, updateOne, bulkWrite };
+      return { service, updateOne, bulkWrite, deleteMany, lock };
     };
 
     const snapshotFor = (date: string) => WalletStatsStorage.newSnapshot({ chain: 'BTC', network: 'mainnet', date });
@@ -150,6 +156,49 @@ describe('WalletStats Backfiller', function() {
       // The whole point: an existing snapshot, interval or backfill, must survive untouched.
       expect(Object.keys(update)).to.deep.equal(['$setOnInsert']);
       expect(update.$set).to.equal(undefined);
+    });
+
+    it('writes under the per-date lock the collector uses, and releases it', async () => {
+      const { service, lock, updateOne } = makeBackfillDeps();
+      const snapshot = snapshotFor('2026-08-03');
+      expect(await service.persistBackfill({ chain: 'BTC', network: 'mainnet', snapshot, walletFacts: [] })).to.equal(true);
+      expect(lock.acquire.firstCall.args[0]).to.include({ chain: 'BTC', network: 'mainnet', date: '2026-08-03', owner: snapshot.meta.runId });
+      expect(lock.release.calledAfter(updateOne)).to.equal(true);
+    });
+
+    it('writes nothing while another run holds the date', async () => {
+      const { service, updateOne, bulkWrite, deleteMany, lock } = makeBackfillDeps({ acquire: sandbox.stub().resolves(false) });
+      const written = await service.persistBackfill({
+        chain: 'BTC', network: 'mainnet', snapshot: snapshotFor('2026-08-03'), walletFacts: [{} as any]
+      });
+      expect(written).to.equal(false);
+      expect(bulkWrite.called || deleteMany.called || updateOne.called).to.equal(false);
+      expect(lock.release.called).to.equal(false);
+    });
+
+    it('writes nothing when the date was published before the lock was taken', async () => {
+      // Without this, its facts would replace the live run's and delete the rest.
+      const { service, bulkWrite, deleteMany, lock } = makeBackfillDeps({ findOne: sandbox.stub().resolves({ date: '2026-08-03' }) });
+      const written = await service.persistBackfill({
+        chain: 'BTC', network: 'mainnet', snapshot: snapshotFor('2026-08-03'), walletFacts: [{} as any]
+      });
+      expect(written).to.equal(false);
+      expect(bulkWrite.called || deleteMany.called).to.equal(false);
+      expect(lock.release.calledOnce).to.equal(true);
+    });
+
+    it('stops part way when the lock is lost between writes', async () => {
+      const renew = sandbox.stub();
+      renew.onFirstCall().resolves(true);
+      renew.onSecondCall().resolves(false);
+      const { service, updateOne, bulkWrite, deleteMany } = makeBackfillDeps({ renew });
+      const written = await service.persistBackfill({
+        chain: 'BTC', network: 'mainnet', snapshot: snapshotFor('2026-08-03'), walletFacts: [{} as any]
+      });
+      expect(written).to.equal(false);
+      expect(bulkWrite.calledOnce).to.equal(true);
+      expect(deleteMany.called).to.equal(false);
+      expect(updateOne.called).to.equal(false);
     });
 
     it('stamps the snapshot as backfilled', async () => {
@@ -597,7 +646,7 @@ describe('WalletStats Backfiller', function() {
       const fetch = sandbox
         .stub(instance, 'fetchAddressActivityDates')
         .resolves(over.stamps ?? [new Date('2026-07-30T00:00:00Z')]);
-      const persist = sandbox.stub(instance, 'persistBackfill').resolves();
+      const persist = sandbox.stub(instance, 'persistBackfill').resolves(true);
       sandbox.stub(instance.svc, 'detectDups').resolves(new Set());
       return { instance, exists, fetch, persist, waitFn };
     };
@@ -855,7 +904,7 @@ describe('WalletStats Backfiller', function() {
       const balances = sandbox.stub(service, 'collectUtxoBalancesAt').resolves(new Map());
       const activity = sandbox.stub(service, 'collectUtxoActivityAt').resolves(new Map());
       const dups = sandbox.stub(service.svc, 'detectDups').resolves(new Set());
-      const persist = sandbox.stub(service, 'persistBackfill').resolves();
+      const persist = sandbox.stub(service, 'persistBackfill').resolves(true);
       return { service, exists, balances, activity, dups, persist, waitFn };
     };
 

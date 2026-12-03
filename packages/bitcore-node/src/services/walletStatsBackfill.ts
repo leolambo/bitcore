@@ -5,7 +5,7 @@ import { IWalletStats } from '../models/walletStats';
 import { IWalletStatsWallet } from '../models/walletStatsWallet';
 import { SpentHeightIndicators } from '../types/Coin';
 import { isYyyyMmDd } from '../utils/date';
-import { MoralisTransfer, WalletStats, WalletStatsService } from './walletStats';
+import { LOCK_TTL_MS, MoralisTransfer, WalletStats, WalletStatsService } from './walletStats';
 
 export interface BackfillSummary {
   written: number;
@@ -160,24 +160,50 @@ export class WalletStatsBackfiller {
   // a snapshot taken live is the authoritative one and reconstruction must never
   // overwrite it. buildSnapshot is shared and stamps every snapshot 'interval', so
   // the source is corrected here, at the one place every backfill write passes.
+  //
+  // The writes run under the same per-date lock the collector takes, because writing
+  // facts also deletes other runs' facts for the date. Returns false, writing nothing
+  // more, when another run holds the lock, publishes the date first, or takes the lock
+  // part way.
   async persistBackfill(params: {
     chain: string;
     network: string;
     snapshot: IWalletStats;
     walletFacts: IWalletStatsWallet[];
     partial?: string[];
-  }) {
+  }): Promise<boolean> {
     const { chain, network, snapshot, walletFacts, partial } = params;
-    await this.service.persistWalletFacts({ chain, network, date: snapshot.date, runId: snapshot.meta.runId, walletFacts });
-    const toInsert: IWalletStats = {
-      ...snapshot,
-      meta: { ...snapshot.meta, source: 'backfill', ...(partial?.length ? { partial } : {}) }
-    };
-    await this.service.walletStatsModel.collection.updateOne(
-      { chain, network, date: snapshot.date },
-      { $setOnInsert: toInsert },
-      { upsert: true }
-    );
+    const { date } = snapshot;
+    const locks = this.service.walletStatsLockModel;
+    const lock = { chain, network, date, owner: snapshot.meta.runId };
+    const now = () => new Date(this.service.nowFn());
+    if (!(await locks.acquire({ ...lock, now: now(), ttlMs: LOCK_TTL_MS }))) {
+      return false;
+    }
+    try {
+      if (await this.snapshotExists({ chain, network, date })) {
+        return false;
+      }
+      // The writes are short, so renewing before each one stands in for a heartbeat.
+      const keepLock = () => locks.renew({ ...lock, now: now(), ttlMs: LOCK_TTL_MS });
+      const runId = snapshot.meta.runId;
+      if (!(await this.service.persistWalletFacts({ chain, network, date, runId, walletFacts, keepLock }))) {
+        return false;
+      }
+      if (!(await keepLock())) {
+        return false;
+      }
+      const toInsert: IWalletStats = {
+        ...snapshot,
+        meta: { ...snapshot.meta, source: 'backfill', ...(partial?.length ? { partial } : {}) }
+      };
+      await this.service.walletStatsModel.collection.updateOne({ chain, network, date }, { $setOnInsert: toInsert }, { upsert: true });
+      return true;
+    } finally {
+      await locks.release(lock).catch(err =>
+        logger.warn(`Wallet Stats backfill: could not release the ${chain}:${network} ${date} lock: ${err.message || err}`)
+      );
+    }
   }
 
   // Per-wallet balances as they stood at a past date. Mirrors the cutoff semantics
@@ -591,7 +617,7 @@ export class WalletStatsBackfiller {
         }
         snapshot.meta.erroredWalletCnt = erroredWalletCnt;
         snapshot.meta.completedAt = new Date(this.service.nowFn());
-        await this.persistBackfill({
+        const written = await this.persistBackfill({
           chain,
           network,
           snapshot,
@@ -600,7 +626,12 @@ export class WalletStatsBackfiller {
           // is every wallet or just the ones that failed.
           ...(unread ? { partial: ['balances'] } : {})
         });
-        summary.written++;
+        if (written) {
+          summary.written++;
+        } else {
+          summary.skipped++;
+          logger.info(`Wallet Stats backfill: ${chain}:${network} ${date} was claimed by another run; skipped`);
+        }
       } catch (err: any) {
         summary.erroredDates++;
         logger.error(`Wallet Stats backfill error for ${chain}:${network} ${date}: ${err.stack || err.message || err}`);
@@ -664,8 +695,12 @@ export class WalletStatsBackfiller {
           dups
         });
         snapshot.meta.completedAt = new Date(this.service.nowFn());
-        await this.persistBackfill({ chain, network, snapshot, walletFacts });
-        summary.written++;
+        if (await this.persistBackfill({ chain, network, snapshot, walletFacts })) {
+          summary.written++;
+        } else {
+          summary.skipped++;
+          logger.info(`Wallet Stats backfill: ${chain}:${network} ${date} was claimed by another run; skipped`);
+        }
       } catch (err: any) {
         summary.erroredDates++;
         logger.error(`Wallet Stats backfill error for ${chain}:${network} ${date}: ${err.stack || err.message || err}`);
