@@ -1,10 +1,8 @@
 import express from 'express';
 import { Utils } from '../../common/utils';
-import { ClientError } from '../../errors/clienterror';
 import { Errors } from '../../errors/errordefinitions';
 import { WalletService, checkRequired } from '../../server';
-import { error } from '../helpers';
-import { getCredentials, getMessage } from './authRequest';
+import { getCredentials, getMessage, returnAuthError } from './authRequest';
 import type { ITssKeyMessageObject, TssKeyGenModel } from '../../model/tsskeygen';
 import type { ITssSigMessageObject, TssSigGenModel } from '../../model/tsssign';
 
@@ -60,6 +58,12 @@ export function authTssKeyGenRequest(params: { bypassExpired?: boolean } = {}): 
         throw Errors.TSS_SESSION_EXPIRED;
       }
 
+      const message = body?.message;
+      if (message && (message.partyId >= session.n ||
+        (Array.isArray(message.p2pMessages) && message.p2pMessages.some(m => m.to >= session.n)))) {
+        throw Errors.TSS_INVALID_MESSAGE.withMessage('Party ID is out of range for this session');
+      }
+
       const isRound0Msg = body?.message?.round === 0;
       const awaitingJoiners = session.participants.some(p => !p); // session.participants is initiated with n slots (initally null) that get populated as participants join
       const participantIdx = session.participants.indexOf(copayerId); // equals -1 if the copayer has not joined yet
@@ -87,6 +91,10 @@ export function authTssKeyGenRequest(params: { bypassExpired?: boolean } = {}): 
         throw Errors.NOT_AUTHORIZED.withMessage('Copayer not found in session');
       }
 
+      if (message && participantIdx > -1 && message.partyId !== participantIdx) {
+        throw Errors.NOT_AUTHORIZED.withMessage('Copayer does not own this partyId');
+      }
+
       let pubKey: string = null;
       if (session?.schemeVersion <= 1.1) {
         // session.authPublicKeys was not added until 1.2, so fetch public key from the first round messages instead (old way)
@@ -112,10 +120,7 @@ export function authTssKeyGenRequest(params: { bypassExpired?: boolean } = {}): 
       req.session = session;
       return next();
     } catch (err) {
-      if (err instanceof ClientError) {
-        return error.returnError(err, res, req);
-      }
-      return error.returnError(new ClientError({ code: 'INTERNAL_ERROR' }), res, req);
+      return returnAuthError(err, req, res);
     }
   };
 };
@@ -179,10 +184,7 @@ export function authTssSignRequest(params: { joinable?: boolean } = {}): express
       
       return next();
     } catch (err) {
-      if (err instanceof ClientError) {
-        return error.returnError(err, res, req);
-      }
-      return error.returnError(new ClientError({ code: 'INTERNAL_ERROR' }), res, req);
+      return returnAuthError(err, req, res);
     }
   };
 };

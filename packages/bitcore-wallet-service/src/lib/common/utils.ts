@@ -99,8 +99,19 @@ export const Utils = {
     }
   },
 
-  isObject(obj) {
-    return obj && typeof obj === 'object' && !Array.isArray(obj);
+  /**
+   * obj[key], but only if obj has key as an own property. Use it to look up a key that comes from outside
+   * (a request, an API response) so that names like "__proto__" or "constructor" can't resolve to inherited members.
+   */
+  getOwn(obj: any, key: PropertyKey): any {
+    return obj != null && Object.hasOwn(obj, key) ? obj[key] : undefined;
+  },
+
+  /**
+   * True for a non-null, non-array object. Always returns a boolean, never the falsy input itself.
+   */
+  isObject(obj: unknown): obj is Record<string, any> {
+    return typeof obj === 'object' && obj !== null && !Array.isArray(obj);
   },
 
   /**
@@ -111,6 +122,14 @@ export const Utils = {
    */
   isNumber(val) {
     return val != null && !isNaN(val);
+  },
+
+  /**
+   * True for a numeric, non-negative safe integer, excluding negative zero and numeric strings.
+   * Does not enforce JavaScript's array-index limit or an application-specific upper bound.
+   */
+  isCanonicalIndex(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
   },
 
   /**
@@ -150,6 +169,14 @@ export const Utils = {
       ret = new BitcoreLib.encoding.BufferReader(ret).readReverse();
     }
     return ret;
+  },
+
+  /**
+   * True for a hex-encoded compressed or uncompressed secp256k1 public key that is a point on the curve.
+   * BitcoreLib.PublicKey.isValid alone accepts strings of the wrong length, so the format is checked first.
+   */
+  isValidSecp256k1PublicKey(value: unknown): value is string {
+    return typeof value === 'string' && /^(0[23][0-9a-f]{64}|04[0-9a-f]{128})$/i.test(value) && BitcoreLib.PublicKey.isValid(value);
   },
 
   verifyMessage(message, signature, publicKey) {
@@ -398,11 +425,8 @@ export const Utils = {
 
   // Good for going from generic 'testnet' to specific 'testnet3', 'sepolia', etc
   getNetworkName(chain, network) {
-    const aliases = Constants.NETWORK_ALIASES[chain];
-    if (aliases && aliases[network]) {
-      return aliases[network];
-    }
-    return network;
+    const alias = Utils.getOwn(Utils.getOwn(Constants.NETWORK_ALIASES, chain), network);
+    return alias || network;
   },
 
   // Good for going from specific 'testnet3', 'sepolia', etc to generic 'testnet'
