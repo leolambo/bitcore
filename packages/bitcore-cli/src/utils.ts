@@ -287,6 +287,8 @@ export class Utils {
         return 'sat/kB';
       case 'xrp':
         return 'drops';
+      case 'trx':
+        return 'sun';
       case 'sol':
         return 'lamports';
       default:
@@ -303,6 +305,7 @@ export class Utils {
       case 'gwei':
         return `${Number(feeRate) / 1e9} Gwei`;
       case 'drops':
+      case 'sun':
       case 'lamports':
       default:
         return `${Number(feeRate)} ${feeUnit}`;
@@ -326,6 +329,7 @@ export class Utils {
       case 'ltc':
         return (sats / 1e8).toLocaleString('fullwide', { useGrouping: false, minimumFractionDigits: 0, maximumFractionDigits: 8 });
       case 'xrp':
+      case 'trx':
         return (sats / 1e6).toLocaleString('fullwide', { useGrouping: false, minimumFractionDigits: 0, maximumFractionDigits: 6 });
       case 'sol':
         return (sats / 1e9).toLocaleString('fullwide', { useGrouping: false, minimumFractionDigits: 0, maximumFractionDigits: 9 });
@@ -350,6 +354,7 @@ export class Utils {
       case 'ltc':
         return convert(1e8);
       case 'xrp':
+      case 'trx':
         return convert(1e6);
       case 'sol':
         return convert(1e9);

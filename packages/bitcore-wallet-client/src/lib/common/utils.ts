@@ -28,7 +28,8 @@ const Bitcore_ = {
   xrp: BitcoreLib,
   doge: BitcoreLibDoge,
   ltc: BitcoreLibLtc,
-  sol: BitcoreLib
+  sol: BitcoreLib,
+  trx: BitcoreLib
 };
 const PrivateKey = BitcoreLib.PrivateKey;
 const PublicKey = BitcoreLib.PublicKey;

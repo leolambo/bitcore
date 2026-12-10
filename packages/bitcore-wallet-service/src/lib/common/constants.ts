@@ -14,7 +14,8 @@ export const Constants = {
     XRP: 'xrp',
     DOGE: 'doge',
     LTC: 'ltc',
-    SOL: 'sol'
+    SOL: 'sol',
+    TRX: 'trx'
   },
 
   BITPAY_SUPPORTED_COINS: {
@@ -118,7 +119,8 @@ export const Constants = {
     base: ['livenet', 'sepolia', 'holesky', 'regtest'],
     op: ['livenet', 'sepolia', 'holesky', 'regtest'],
     arc: ['livenet', 'testnet'],
-    sol: ['livenet', 'testnet', 'devnet', 'regtest']
+    sol: ['livenet', 'testnet', 'devnet', 'regtest'],
+    trx: ['livenet', 'testnet', 'regtest']
   } as const satisfies Record<string, readonly string[]>,
 
   // These aliases are here to support legacy clients so don't change them lightly

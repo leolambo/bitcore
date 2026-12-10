@@ -109,6 +109,17 @@ export const UNITS = {
       minDecimals: 2
     }
   },
+  trx: {
+    toSatoshis: 1e6, // 1 TRX = 1,000,000 sun
+    full: {
+      maxDecimals: 6,
+      minDecimals: 6
+    },
+    short: {
+      maxDecimals: 6,
+      minDecimals: 2
+    }
+  },
   busd: {
     toSatoshis: 1e18,
     full: {
