@@ -3738,6 +3738,7 @@ export class API extends EventEmitter {
           { coin: 'arc', chain: 'arc', network: 'livenet' },
           { coin: 'xrp', chain: 'xrp', network: 'livenet' },
           { coin: 'sol', chain: 'sol', network: 'livenet' },
+          { coin: 'trx', chain: 'trx', network: 'livenet' },
           { coin: 'doge', chain: 'doge', network: 'livenet' },
           { coin: 'ltc', chain: 'ltc', network: 'livenet' },
           { coin: 'btc', chain: 'btc', network: 'livenet', multisig: true },

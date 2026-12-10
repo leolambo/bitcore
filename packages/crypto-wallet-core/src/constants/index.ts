@@ -9,6 +9,7 @@ import {
   MULTISIG_CHAINS,
   RIPPLE_CHAINS,
   SVM_CHAINS,
+  TRON_CHAINS,
   UTXO_CHAINS,
 } from './chains';
 import { FEE_MINIMUMS } from './feeMinimums';
@@ -21,6 +22,7 @@ export const Constants = {
   EVM_CHAINS,
   SVM_CHAINS,
   RIPPLE_CHAINS,
+  TRON_CHAINS,
   SCRIPT_TYPES,
   CHAINS,
   MULTISIG_CHAINS,

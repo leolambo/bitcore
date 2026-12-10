@@ -78,6 +78,7 @@ const Bitcore_ = {
   doge: BitcoreDoge,
   ltc: BitcoreLtc,
   sol: Bitcore,
+  trx: Bitcore,
 };
 
 const {
@@ -673,6 +674,11 @@ export class WalletService implements IWalletService {
       if (!multisig && !opts.tssKeyId) {
         return cb(new ClientError('TSS key session id is required for this chain'));
       }
+    }
+
+    // TRX has neither multisig nor TSS signing yet. (SOL also reports no TSS support but is left as it was.)
+    if (opts.tssKeyId && opts.chain === Constants.CHAINS.TRX && !ChainService.supportsThresholdsig(opts.chain)) {
+      return cb(new ClientError('Threshold signature wallets are not supported for this chain'));
     }
 
     if (opts.tssKeyId) {
@@ -2946,6 +2952,10 @@ export class WalletService implements IWalletService {
             const Err = Errors.NETWORK_SUSPENDED;
             Err.message = Err.message.replace('$network', wallet.chain.toUpperCase());
             return cb(Err);
+          }
+
+          if (!ChainService.supportsTxProposals(wallet.chain)) {
+            return cb(new ClientError('NOT_SUPPORTED', `${wallet.chain.toUpperCase()} transactions are not supported yet`));
           }
 
           checkTxpAlreadyExists(opts.txProposalId, (err, txp) => {
