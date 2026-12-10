@@ -38,6 +38,34 @@ describe('TRX wallet identity', function() {
     });
   });
 
+  describe('offline proposal signing (no BWS)', () => {
+    // Same synthetic transfer as crypto-wallet-core/test/trx-transactions.test.ts, checked there
+    // against an independent implementation and the TRON developer docs.
+    const txp = {
+      chain: 'trx',
+      coin: 'trx',
+      network: 'livenet',
+      from: TRX_ADDRESS_0_0,
+      outputs: [{ toAddress: 'TVqTEPUPiTxhzaSnD9xXEvarUQooLibkXM', amount: 1500000 }],
+      refBlockBytes: 'd156',
+      refBlockHash: 'd46d1188196e3ee5',
+      expiration: 1793950773000,
+      timestamp: 1793950715968
+    };
+    const unsignedTx = '0a85010a02d1562208d46d1188196e3ee54088deb1fe9a345a67080112630a2d747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e5472616e73666572436f6e747261637412320a1541c8599111f29c1e1e061265b4af93ea1f274ad78a121541d9eb1101ba37f55c436cc668ed1ac18d23d6c66318e0c65b70c0a0aefe9a34';
+    const signature = '7b23fe2454e8ad5a37d236105b4d58cd400dcc0886beb64cd514e27861a958bb4a606d5e3fb63e0f019ce1fefa2e0dc0750152f04c6e796378111ab7e46f5d7101';
+
+    it('should build the native transfer from proposal fields', () => {
+      Utils.buildTx(txp).uncheckedSerialize().should.deep.equal([unsignedTx]);
+    });
+
+    it('should sign with the m/44\'/195\'/0\'/0/0 key', async () => {
+      const key = new Key({ seedData: MNEMONIC, seedType: 'mnemonic' });
+      const signatures = await key.sign("m/44'/195'/0'", txp);
+      signatures.should.deep.equal([signature]);
+    });
+  });
+
   describe('amount display', () => {
     it('should format sun as 6-decimal TRX', () => {
       Utils.formatAmount(1234567, 'trx', { fullPrecision: true }).should.equal('1.234567');
