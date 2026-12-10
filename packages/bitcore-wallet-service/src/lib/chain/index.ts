@@ -15,6 +15,7 @@ import { LtcChain } from './ltc';
 import { MaticChain } from './matic';
 import { OpChain } from './op';
 import { SolChain } from './sol';
+import { TrxChain } from './trx';
 import { XrpChain } from './xrp';
 
 const Constants = Common.Constants;
@@ -32,7 +33,8 @@ const chains: { [chain: string]: IChain } = {
   XRP: new XrpChain(),
   DOGE: new DogeChain(),
   LTC: new LtcChain(),
-  SOL: new SolChain()
+  SOL: new SolChain(),
+  TRX: new TrxChain()
 };
 
 class ChainProxy {
@@ -155,6 +157,10 @@ class ChainProxy {
 
   supportsThresholdsig(chain: string): boolean {
     return this.get(chain).supportsThresholdsig();
+  }
+
+  supportsTxProposals(chain: string): boolean {
+    return this.get(chain).supportsTxProposals?.() ?? true;
   }
 
   addSignaturesToBitcoreTx(chain, tx, inputs, inputPaths, signatures, xpub, signingMethod) {

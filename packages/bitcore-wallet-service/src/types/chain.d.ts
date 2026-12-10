@@ -44,6 +44,8 @@ export interface IChain {
   isSingleAddress(): boolean;
   supportsMultisig(): boolean;
   supportsThresholdsig(): boolean;
+  /** Defaults to true when a chain does not implement it. */
+  supportsTxProposals?(): boolean;
   notifyConfirmations(network: string): boolean;
   addSignaturesToBitcoreTx(
     tx: string,

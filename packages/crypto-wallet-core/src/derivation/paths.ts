@@ -39,6 +39,9 @@ export const Paths = {
   SOL: {
     default: "m/44'/501'/",
   },
+  TRX: {
+    default: "m/44'/195'/",
+  },
   default: {
     testnet: "m/44'/1'/"
   }

@@ -29,6 +29,7 @@ const Bitcore = {
   doge: BitcoreLibDoge,
   ltc: BitcoreLibLtc,
   sol: BitcoreLib,
+  trx: BitcoreLib,
 };
 
 export interface IWallet<isSharedT = boolean | (() => boolean)> {
