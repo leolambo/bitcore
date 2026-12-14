@@ -163,6 +163,10 @@ class ChainProxy {
     return this.get(chain).supportsTxProposals?.() ?? true;
   }
 
+  getMissingExplorerError(chain: string) {
+    return this.get(chain).getMissingExplorerError?.();
+  }
+
   addSignaturesToBitcoreTx(chain, tx, inputs, inputPaths, signatures, xpub, signingMethod) {
     this.get(chain).addSignaturesToBitcoreTx(tx, inputs, inputPaths, signatures, xpub, signingMethod);
   }
