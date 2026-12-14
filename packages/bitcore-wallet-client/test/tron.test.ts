@@ -162,6 +162,9 @@ describe('TRX wallet identity', function() {
       (await main.createAddress()).address.should.equal(TRX_ADDRESS_0_0);
       (await test.createAddress()).address.should.equal(TRX_ADDRESS_0_0);
       main.credentials.copayerId.should.not.equal(test.credentials.copayerId);
+      // BWC keeps the generic testnet name; BWS stores the canonical Nile name
+      test.credentials.network.should.equal('testnet');
+      (await test.getStatus({})).wallet.network.should.equal('nile');
 
       const { clients } = await Client.serverAssistedImport(
         { words: MNEMONIC, includeTestnetWallets: true }, helpers.newClient(app)

@@ -120,7 +120,7 @@ export const Constants = {
     op: ['livenet', 'sepolia', 'holesky', 'regtest'],
     arc: ['livenet', 'testnet'],
     sol: ['livenet', 'testnet', 'devnet', 'regtest'],
-    trx: ['livenet', 'testnet', 'regtest']
+    trx: ['livenet', 'nile', 'regtest']
   } as const satisfies Record<string, readonly string[]>,
 
   // These aliases are here to support legacy clients so don't change them lightly
@@ -170,6 +170,10 @@ export const Constants = {
     sol: {
       mainnet: 'livenet',
       testnet: 'devnet'
+    },
+    trx: {
+      mainnet: 'livenet',
+      testnet: 'nile'
     }
   },
 
