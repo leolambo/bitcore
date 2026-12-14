@@ -2137,6 +2137,12 @@ export class WalletService implements IWalletService {
         return cb(null, emptyBalance);
       }
 
+      // Only chains that declare a missing-explorer error pay for this extra lookup
+      const unsupported = ChainService.getMissingExplorerError(wallet.chain);
+      if (unsupported && !this._getBlockchainExplorer(wallet.chain, wallet.network)) {
+        return cb(unsupported);
+      }
+
       this.syncWallet(wallet, err => {
         if (err) return cb(err);
         return ChainService.getWalletBalance(this, wallet, opts, cb);
@@ -2198,6 +2204,10 @@ export class WalletService implements IWalletService {
 
     this.getWallet({}, (err, wallet) => {
       if (err) return cb(err);
+
+      if (!ChainService.supportsTxProposals(wallet.chain)) {
+        return cb(new ClientError('NOT_SUPPORTED', `${wallet.chain.toUpperCase()} transactions are not supported yet`));
+      }
 
       const feeArgs = boolToNum(!!opts.feeLevel) + boolToNum(_.isNumber(opts.feePerKb));
       if (feeArgs > 1) return cb(new ClientError('Only one of feeLevel/feePerKb can be specified'));
@@ -2309,6 +2319,10 @@ export class WalletService implements IWalletService {
 
     opts.network = Utils.getNetworkName(opts.chain, opts.network) || 'livenet';
     if (!Utils.checkValueInCollection(opts.network, Constants.NETWORKS[opts.chain])) return cb(new ClientError('Invalid network'));
+
+    if (!ChainService.supportsTxProposals(opts.chain)) {
+      return cb(new ClientError('NOT_SUPPORTED', `${opts.chain.toUpperCase()} fee levels are not supported yet`));
+    }
 
     if (!CWCUtils.isEvmChain(opts.chain) || opts.txType != '2') {
       // Normalize so the cache isn't polluted/duplicated with non-EVM/inferred txTypes.

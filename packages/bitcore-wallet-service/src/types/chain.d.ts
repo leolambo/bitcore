@@ -1,3 +1,4 @@
+import { ClientError } from 'src/lib/errors/clienterror';
 import { ITxProposal, IWallet, TxProposal } from 'src/lib/model';
 import { WalletService } from 'src/lib/server';
 
@@ -46,6 +47,8 @@ export interface IChain {
   supportsThresholdsig(): boolean;
   /** Defaults to true when a chain does not implement it. */
   supportsTxProposals?(): boolean;
+  /** Error to return when the chain has no explorer configured. Chains without it keep the generic error. */
+  getMissingExplorerError?(): ClientError | undefined;
   notifyConfirmations(network: string): boolean;
   addSignaturesToBitcoreTx(
     tx: string,

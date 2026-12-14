@@ -25,6 +25,10 @@ export class TrxChain implements IChain {
     return false;
   }
 
+  getMissingExplorerError() {
+    return new ClientError('NOT_SUPPORTED', 'TRX balance is unavailable: no TRX explorer is configured');
+  }
+
   isUTXOChain() {
     return false;
   }
@@ -83,7 +87,7 @@ export class TrxChain implements IChain {
   getWalletBalance(server, wallet, _opts, cb) {
     const bc = server._getBlockchainExplorer(wallet.chain || wallet.coin, wallet.network);
     if (!bc) {
-      return cb(new ClientError('NOT_SUPPORTED', 'TRX balance is unavailable: no TRX explorer is configured'));
+      return cb(this.getMissingExplorerError());
     }
     bc.getBalance(wallet, (err, bcBalance) => {
       if (err) return cb(err);
@@ -100,7 +104,9 @@ export class TrxChain implements IChain {
       server.storage.fetchAddressesPage(server.walletId, { limit: 1 }, (err, addresses) => {
         if (err) return cb(err);
         if (addresses.length > 0) {
-          result.byAddress = [{ address: addresses[0].address, path: addresses[0].path, amount: balance }];
+          const address = { ...addresses[0] };
+          this.addressFromStorageTransform(wallet.network, address);
+          result.byAddress = [{ address: address.address, path: address.path, amount: balance }];
         }
         return cb(null, result);
       });
