@@ -5,6 +5,8 @@ import 'chai/register-should';
 import util from 'util';
 import sinon from 'sinon';
 import config from '../../src/config';
+import { Deriver } from '@bitpay-labs/crypto-wallet-core';
+import { Wallet } from '../../src/lib/model';
 import { WalletService } from '../../src/lib/server';
 import * as TestData from '../testdata';
 import helpers from './helpers';
@@ -13,9 +15,10 @@ const should = chai.should();
 
 describe('TRX wallet service', function() {
   let blockchainExplorer;
+  let storage;
 
   before(async function() {
-    ({ blockchainExplorer } = await helpers.before());
+    ({ blockchainExplorer, storage } = await helpers.before());
   });
 
   beforeEach(async function() {
@@ -152,5 +155,107 @@ describe('TRX wallet service', function() {
         stored.address.should.equal(address.address);
       });
     }
+  });
+  describe('Nile testnet naming', function() {
+    const copayer = TestData.copayers[0];
+    const LOCAL_EXPLORER = 'http://127.0.0.1:9';
+    let allowRegtest;
+    beforeEach(function() {
+      allowRegtest = config.allowRegtest;
+      config.allowRegtest = true;
+    });
+    afterEach(function() {
+      config.allowRegtest = allowRegtest;
+    });
+
+    const createTrxWallet = async (network: string) => {
+      const creator = new WalletService();
+      const walletId = await call(creator, 'createWallet', { name: 'trx', m: 1, n: 1, pubKey: TestData.keyPair.pub, coin: 'trx', network });
+      const { copayerId } = await call(creator, 'joinWallet', helpers.getSignedCopayerOpts({
+        walletId,
+        coin: 'trx',
+        name: 'copayer 1',
+        xPubKey: network === 'livenet' ? copayer.xPubKey_44H_0H_0H : copayer.xPubKey_44H_0H_0HtSAME,
+        requestPubKey: copayer.pubKey_1H_0
+      }));
+      return helpers.getAuthServer(copayerId);
+    };
+
+    it('should store the generic testnet name as nile', async function() {
+      const server = await createTrxWallet('testnet');
+      const wallet = await call(server, 'getWallet', {});
+      wallet.network.should.equal('nile');
+    });
+
+    it('should accept nile directly', async function() {
+      const server = await createTrxWallet('nile');
+      const wallet = await call(server, 'getWallet', {});
+      wallet.network.should.equal('nile');
+    });
+
+    it('should keep regtest separate from nile', async function() {
+      const server = await createTrxWallet('regtest');
+      const wallet = await call(server, 'getWallet', {});
+      wallet.network.should.equal('regtest');
+    });
+
+    it('should derive the receive address from the testnet xpub and store it with the nile suffix', async function() {
+      const server = await createTrxWallet('testnet');
+      const address = await call(server, 'createAddress', {});
+      address.address.should.equal(Deriver.deriveAddress('TRX', 'testnet', copayer.xPubKey_44H_0H_0HtSAME, 0, false));
+      address.network.should.equal('nile');
+      const stored = await storage.db.collection('addresses').findOne({ walletId: server.walletId });
+      stored.address.should.equal(address.address + ':nile');
+    });
+
+    it('should derive the same BE auth keys as the generic testnet name', async function() {
+      const server = await createTrxWallet('livenet');
+      const stored = (await call(server, 'getWallet', {})).toObject();
+      const base = (network: string) => Wallet.fromObj({ ...stored, network, beAuthPrivateKey2: undefined, beAuthPublicKey2: undefined });
+      const nile = base('nile');
+      const generic = base('testnet');
+      nile.updateBEKeys();
+      generic.updateBEKeys();
+      nile.beAuthPrivateKey2.should.equal(generic.beAuthPrivateKey2);
+    });
+
+    it('should route and authenticate explorer registration on the configured nile explorer', async function() {
+      const server = await createTrxWallet('testnet');
+      server.blockchainExplorer = undefined;
+      server.blockchainExplorerOpts = { trx: { nile: { url: LOCAL_EXPLORER } } };
+      const wallet = await call(server, 'getWallet', {});
+      const bc = server._getBlockchainExplorer(wallet.chain, wallet.network);
+      bc.network.should.equal('nile');
+      bc.baseUrl.should.equal(LOCAL_EXPLORER + '/api/TRX/nile');
+
+      const calls = [];
+      bc.Client = class {
+        opts;
+        constructor(opts) { this.opts = opts; }
+        register(args) { calls.push({ ...this.opts, ...args }); return Promise.resolve(); }
+      };
+      wallet.updateBEKeys();
+      await util.promisify(bc.register).call(bc, wallet);
+      calls.should.have.length(1);
+      calls[0].baseUrl.should.equal(LOCAL_EXPLORER + '/api/TRX/nile');
+      calls[0].authKey.toString().should.equal(wallet.beAuthPrivateKey2);
+      calls[0].payload.should.deep.equal({ name: wallet.id, pubKey: wallet.beAuthPublicKey2 });
+    });
+
+    it('should not fall back to a public TRX explorer', async function() {
+      const server = await createTrxWallet('testnet');
+      server.blockchainExplorer = undefined;
+      server.blockchainExplorerOpts = {};
+      should.not.exist(server._getBlockchainExplorer('trx', 'testnet'));
+      should.not.exist(server._getBlockchainExplorer('trx', 'livenet'));
+    });
+
+    it('should say fee levels are not supported for nile and its testnet alias', async function() {
+      const server = await createTrxWallet('testnet');
+      for (const network of ['nile', 'testnet']) {
+        const err = await callErr(server, 'getFeeLevels', { chain: 'trx', network });
+        err.should.include({ code: 'NOT_SUPPORTED' });
+      }
+    });
   });
 });

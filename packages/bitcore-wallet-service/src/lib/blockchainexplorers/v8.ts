@@ -28,7 +28,8 @@ const Bitcore_ = {
   op: Bitcore,
   base: Bitcore,
   arc: Bitcore,
-  sol: Bitcore
+  sol: Bitcore,
+  trx: Bitcore
 };
 
 const { Constants, Defaults, Utils } = Common;
