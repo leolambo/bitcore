@@ -1,9 +1,27 @@
-/* eslint-disable no-bitwise -- protobuf varint and field-key encoding are bit operations */
 import { createHash } from 'crypto';
 import BitcoreLib from '@bitpay-labs/bitcore-lib';
 import { ethers } from 'ethers';
 import { TrxDeriver } from '../../derivation/trx';
 import { TrxValidation } from '../../validation/trx';
+import { WIRE_BYTES, WIRE_VARINT, bytesField, decodeFields, only, toSafeNumber, varintField } from './protobuf';
+import {
+  ANY_TYPE_URL,
+  ANY_VALUE,
+  CONTRACT_PARAMETER,
+  CONTRACT_TYPE,
+  RAW_CONTRACT,
+  RAW_EXPIRATION,
+  RAW_REF_BLOCK_BYTES,
+  RAW_REF_BLOCK_HASH,
+  RAW_TIMESTAMP,
+  TRANSFER_AMOUNT,
+  TRANSFER_CONTRACT,
+  TRANSFER_CONTRACT_TYPE_URL,
+  TRANSFER_OWNER,
+  TRANSFER_TO,
+  TX_RAW_DATA,
+  TX_SIGNATURE
+} from './schema';
 import type { Key } from '../../types/derivation';
 
 /*
@@ -17,97 +35,7 @@ import type { Key } from '../../types/derivation';
  * reads it but nothing re-encodes it, so signing cannot change the signed fields.
  */
 
-const TRANSFER_CONTRACT = 1;
-const TRANSFER_CONTRACT_TYPE_URL = 'type.googleapis.com/protocol.TransferContract';
-
-// Tron.proto field numbers
-const TX_RAW_DATA = 1;
-const TX_SIGNATURE = 2;
-const RAW_REF_BLOCK_BYTES = 1;
-const RAW_REF_BLOCK_HASH = 4;
-const RAW_EXPIRATION = 8;
-const RAW_CONTRACT = 11;
-const RAW_TIMESTAMP = 14;
-const CONTRACT_TYPE = 1;
-const CONTRACT_PARAMETER = 2;
-const ANY_TYPE_URL = 1;
-const ANY_VALUE = 2;
-const TRANSFER_OWNER = 1;
-const TRANSFER_TO = 2;
-const TRANSFER_AMOUNT = 3;
-
 const SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141n;
-
-const WIRE_VARINT = 0;
-const WIRE_BYTES = 2;
-
-type Field = { field: number; wire: number; value: bigint | Buffer };
-
-function encodeVarint(value: bigint): Buffer {
-  if (value < 0n) throw new Error('Cannot encode a negative varint');
-  const out: number[] = [];
-  do {
-    let byte = Number(value & 0x7fn);
-    value >>= 7n;
-    if (value > 0n) byte |= 0x80;
-    out.push(byte);
-  } while (value > 0n);
-  return Buffer.from(out);
-}
-
-function varintField(field: number, value: number | bigint): Buffer {
-  return Buffer.concat([encodeVarint(BigInt(field << 3 | WIRE_VARINT)), encodeVarint(BigInt(value))]);
-}
-
-function bytesField(field: number, value: Buffer): Buffer {
-  return Buffer.concat([encodeVarint(BigInt(field << 3 | WIRE_BYTES)), encodeVarint(BigInt(value.length)), value]);
-}
-
-function decodeFields(buf: Buffer): Field[] {
-  const fields: Field[] = [];
-  let pos = 0;
-  const readVarint = (): bigint => {
-    let result = 0n;
-    let shift = 0n;
-    for (;;) {
-      if (pos >= buf.length) throw new Error('Truncated TRX transaction');
-      const byte = buf[pos++];
-      result |= BigInt(byte & 0x7f) << shift;
-      if (!(byte & 0x80)) return result;
-      shift += 7n;
-      if (shift > 63n) throw new Error('Invalid varint in TRX transaction');
-    }
-  };
-  while (pos < buf.length) {
-    const key = readVarint();
-    const field = Number(key >> 3n);
-    const wire = Number(key & 7n);
-    if (wire === WIRE_VARINT) {
-      fields.push({ field, wire, value: readVarint() });
-    } else if (wire === WIRE_BYTES) {
-      const len = Number(readVarint());
-      if (pos + len > buf.length) throw new Error('Truncated TRX transaction');
-      fields.push({ field, wire, value: buf.subarray(pos, pos + len) });
-      pos += len;
-    } else {
-      throw new Error(`Unsupported protobuf wire type ${wire} in TRX transaction`);
-    }
-  }
-  return fields;
-}
-
-function only(fields: Field[], field: number, wire: number, name: string): Field['value'] {
-  const matches = fields.filter(f => f.field === field);
-  if (matches.length !== 1 || matches[0].wire !== wire) {
-    throw new Error(`TRX transaction must have exactly one ${name}`);
-  }
-  return matches[0].value;
-}
-
-function toSafeNumber(value: bigint, name: string): number {
-  if (value > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(`TRX ${name} is too large`);
-  return Number(value);
-}
 
 function sha256(buf: Buffer): Buffer {
   return createHash('sha256').update(buf).digest();
