@@ -7,7 +7,7 @@ import { Common } from '../../src/lib/common';
 import { Address } from '../../src/lib/model/address';
 
 const should = chai.should();
-const { Constants, Utils } = Common;
+const { Constants, Defaults, Utils } = Common;
 
 // xpub at m/44'/195'/0' for the public BIP39 test mnemonic "abandon ... about".
 const TRX_ACCOUNT_XPUB = 'xpub6D1AabNHCupeiLM65ZR9UStMhJ1vCpyV4XbZdyhMZBiJXALQtmn9p42VTQckoHVn8WNqS7dqnJokZHAHcHGoaQgmv8D45oNUKx6DZMNZBCd';
@@ -48,21 +48,26 @@ describe('Chain TRX', function() {
       .should.throw(/Invalid address/i);
   });
 
-  it('should not offer transaction proposals while other chains still do', () => {
-    ChainService.supportsTxProposals('trx').should.equal(false);
-    ChainService.supportsTxProposals('btc').should.equal(true);
-    ChainService.supportsTxProposals('xrp').should.equal(true);
+  it('should use the shared fee level estimator with one level and no made-up default rate', () => {
+    Defaults.FEE_LEVELS.trx.should.deep.equal([{ name: 'normal', nbBlocks: 1 }]);
+    should.not.exist((ChainService as any).hasChainFeeLevels);
+    should.not.exist((ChainService as any).getChainFeeLevels);
+    should.not.exist((ChainService.get('trx') as any).getChainFeeLevels);
   });
 
-  it('should refuse to build transactions', async () => {
+  it('should cache the TRX chain tip for less than a transaction stays valid', () => {
+    Defaults.BLOCKHEIGHT_CACHE_TIME.trx.should.be.a('number').and.be.below(Defaults.TRX_TX_EXPIRATION_MS);
+  });
+
+  it('should refuse to quote fees without a TRX provider', async () => {
     let err;
     try {
-      await ChainService.getFee({} as any, { chain: 'trx' } as any, {});
+      await ChainService.getFee({ _getBlockchainExplorer: () => undefined } as any, { chain: 'trx' } as any, {});
     } catch (e) {
       err = e;
     }
     should.exist(err);
-    err.message.should.match(/not supported/i);
+    err.code.should.equal('NOT_SUPPORTED');
     should.exist(ChainService.checkTx({} as any, { chain: 'trx' } as any));
   });
 
@@ -86,12 +91,13 @@ describe('Chain TRX', function() {
     });
   });
 
-  it('should report the explorer balance read-only, with nothing locked', function(done) {
+  it('should report the explorer balance, with nothing locked when nothing is pending', function(done) {
     const server = {
       walletId: '1',
       _getBlockchainExplorer: () => ({
         getBalance: (_wallet, cb) => cb(null, { balance: 7000000, confirmed: 6000000, unconfirmed: 1000000 })
       }),
+      getPendingTxs: (_opts, cb) => cb(null, []),
       storage: { fetchAddressesPage: (_walletId, _opts, cb) => cb(null, [{ address: TRX_ADDRESS_0_0 }]) }
     };
     const wallet = { chain: 'trx', network: 'livenet' };

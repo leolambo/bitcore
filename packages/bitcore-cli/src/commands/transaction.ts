@@ -300,7 +300,7 @@ export async function createTransaction(
   });
 
 
-  const calculatedFeePerKb = txp.feePerKb || (txp.fee != null && txp.gasLimit ? Math.round(Number(txp.fee) / Number(txp.gasLimit)) : undefined);
+  const calculatedFeePerKb = txp.feePerKb ?? (txp.fee != null && txp.gasLimit ? Math.round(Number(txp.fee) / Number(txp.gasLimit)) : undefined);
 
   const lines = [];
   lines.push(`To: ${to}`);
@@ -317,7 +317,8 @@ export async function createTransaction(
     lines.push(`Type: ${txp.txType}`);
   }
   lines.push(`Amount: ${Utils.renderAmount(currency, txp.amount, tokenObj)}`);
-  lines.push(`Fee: ${Utils.renderAmount(chain, txp.fee)} (${Utils.displayFeeRate(chain, calculatedFeePerKb)})`);
+  const displayedFeeRate = Utils.displayFeeRate(chain, calculatedFeePerKb);
+  lines.push(`Fee: ${Utils.renderAmount(chain, txp.fee)}${displayedFeeRate ? ` (${displayedFeeRate})` : ''}`);
   lines.push(`Total: ${tokenObj 
     ? Utils.renderAmount(currency, txp.amount, tokenObj) + ` + ${Utils.renderAmount(chain, txp.fee)}`
     : Utils.renderAmount(currency, BigInt(txp.amount) + BigInt(txp.fee))

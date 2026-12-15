@@ -159,12 +159,12 @@ class ChainProxy {
     return this.get(chain).supportsThresholdsig();
   }
 
-  supportsTxProposals(chain: string): boolean {
-    return this.get(chain).supportsTxProposals?.() ?? true;
-  }
-
   getMissingExplorerError(chain: string) {
     return this.get(chain).getMissingExplorerError?.();
+  }
+
+  async getTxCreateFields(server: WalletService, wallet: IWallet, opts): Promise<Record<string, unknown>> {
+    return (await this.get(wallet.chain).getTxCreateFields?.(server, wallet, opts)) || {};
   }
 
   addSignaturesToBitcoreTx(chain, tx, inputs, inputPaths, signatures, xpub, signingMethod) {

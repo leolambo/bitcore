@@ -604,7 +604,8 @@ export class V8 {
       });
   }
 
-  getBlockchainHeight(cb) {
+  /** Tip height and hash, plus the block time in ms when the tip carries a readable one. */
+  getBlockchainHeight(cb: (err: Error | null, height?: number, hash?: string, time?: number) => void) {
     const url = this.baseUrl + '/block/tip';
 
     this.request
@@ -612,7 +613,8 @@ export class V8 {
       .then(ret => {
         try {
           ret = JSON.parse(ret);
-          return cb(null, ret.height, ret.hash);
+          const time = Date.parse(ret.time);
+          return cb(null, ret.height, ret.hash, Number.isFinite(time) ? time : undefined);
         } catch {
           return cb(new Error('Could not get height from block explorer'));
         }

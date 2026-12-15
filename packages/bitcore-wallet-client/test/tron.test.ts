@@ -211,7 +211,7 @@ describe('TRX wallet identity', function() {
       err.message.should.contain('Threshold signature wallets are not supported for this chain');
     });
 
-    it('should not offer transaction proposals for trx yet', async () => {
+    it('should fail closed on trx proposals when the explorer has no TRX provider', async () => {
       const client = await createTrxWallet();
       await client.createAddress();
       let err;
@@ -223,7 +223,7 @@ describe('TRX wallet identity', function() {
         err = e;
       }
       should.exist(err);
-      err.message.should.match(/not supported/i);
+      err.message.should.match(/NOT_SUPPORTED/);
     });
   });
 });

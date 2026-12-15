@@ -298,6 +298,48 @@ describe('V8', () => {
     });
   });
 
+  describe('#getBlockchainHeight', () => {
+    const makeBE = (get: sinon.SinonStub) => new V8({
+      chain: 'trx',
+      network: 'livenet',
+      url: 'http://dummy/',
+      apiPrefix: 'dummyPath',
+      userAgent: 'testAgent',
+      request: { get } as unknown as typeof request,
+    });
+    // Shape of bitcore-node's /block/tip: the block's API transform, with `time` as an ISO date
+    const tip = (extra = {}) => JSON.stringify({ chain: 'TRX', network: 'mainnet', height: 53590, hash: 'ab'.repeat(32), timeNormalized: '2026-11-07T12:58:36.000Z', ...extra });
+
+    it('should return the tip height, hash and block time in ms', (done) => {
+      const get = sinon.stub().resolves(tip({ time: '2026-11-07T12:58:33.000Z' }));
+      makeBE(get).getBlockchainHeight((err, height, hash, time) => {
+        should.not.exist(err);
+        height.should.equal(53590);
+        hash.should.equal('ab'.repeat(32));
+        time.should.equal(Date.parse('2026-11-07T12:58:33.000Z'));
+        get.firstCall.args[0].should.equal('http://dummy/dummyPath/TRX/mainnet/block/tip');
+        return done();
+      });
+    });
+
+    it('should leave the time out rather than guess when the tip has none or an unreadable one', (done) => {
+      const get = sinon.stub();
+      get.onFirstCall().resolves(tip());
+      get.onSecondCall().resolves(tip({ time: 'not a date' }));
+      const be = makeBE(get);
+      be.getBlockchainHeight((err, height, hash, time) => {
+        should.not.exist(err);
+        height.should.equal(53590);
+        should.not.exist(time);
+        be.getBlockchainHeight((err, _height, _hash, time) => {
+          should.not.exist(err);
+          should.not.exist(time);
+          return done();
+        });
+      });
+    });
+  });
+
   describe('#estimatePriorityFee', () => {
     const makeBE = (get: sinon.SinonStub) => new V8({
       chain: 'eth',
