@@ -1,11 +1,17 @@
 import BitcoreLib from '@bitpay-labs/bitcore-lib';
 import { expect } from 'chai';
+import { TronWeb as TronWebSDK } from 'tronweb';
+import * as CWC from '../src';
 import { Constants, Deriver, Validation } from '../src';
 
 describe('TRX', function () {
   // Published TRON account example: private key -> base58check address.
   const privHex = 'da146374a75310b9666e834ee4ad0866d6f4035967bfc76217c5a495fff9f0d0';
   const expectedAddress = 'TPL66VK2gCXNCD7EJg9pgJRfqcRazjhUZY';
+
+  it('should export the TronWeb SDK constructor from CWC', () => {
+    expect(CWC).to.have.property('TronWeb', TronWebSDK);
+  });
 
   describe('derivation', () => {
     it('should derive the base58check address from a public key', () => {

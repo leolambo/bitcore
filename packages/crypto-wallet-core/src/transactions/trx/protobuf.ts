@@ -20,10 +20,6 @@ export function encodeVarint(value: bigint): Buffer {
   return Buffer.from(out);
 }
 
-export function varintField(field: number, value: number | bigint): Buffer {
-  return Buffer.concat([encodeVarint(BigInt(field << 3 | WIRE_VARINT)), encodeVarint(BigInt(value))]);
-}
-
 export function bytesField(field: number, value: Buffer): Buffer {
   return Buffer.concat([encodeVarint(BigInt(field << 3 | WIRE_BYTES)), encodeVarint(BigInt(value.length)), value]);
 }

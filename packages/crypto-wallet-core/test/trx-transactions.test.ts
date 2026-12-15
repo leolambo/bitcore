@@ -1,4 +1,6 @@
+import { readFileSync } from 'fs';
 import { expect } from 'chai';
+import { txJsonToPb } from 'tronweb/utils';
 import { Transactions } from '../src';
 
 /*
@@ -50,6 +52,14 @@ const SYNTHETIC = {
   signedTx: '0a85010a02d1562208d46d1188196e3ee54088deb1fe9a345a67080112630a2d747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e5472616e73666572436f6e747261637412320a1541c8599111f29c1e1e061265b4af93ea1f274ad78a121541d9eb1101ba37f55c436cc668ed1ac18d23d6c66318e0c65b70c0a0aefe9a3412417b23fe2454e8ad5a37d236105b4d58cd400dcc0886beb64cd514e27861a958bb4a606d5e3fb63e0f019ce1fefa2e0dc0750152f04c6e796378111ab7e46f5d7101'
 };
 
+// Same transfer as SYNTHETIC with larger amounts. Varints checked by hand: 2^31 = 80 80 80 80 08,
+// 2^32 = 80 80 80 80 10, 2^53 - 1 = ff ff ff ff ff ff ff 0f.
+const LARGE_AMOUNTS = {
+  2147483648: '0a87010a02d1562208d46d1188196e3ee54088deb1fe9a345a69080112650a2d747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e5472616e73666572436f6e747261637412340a1541c8599111f29c1e1e061265b4af93ea1f274ad78a121541d9eb1101ba37f55c436cc668ed1ac18d23d6c66318808080800870c0a0aefe9a34',
+  4294967296: '0a87010a02d1562208d46d1188196e3ee54088deb1fe9a345a69080112650a2d747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e5472616e73666572436f6e747261637412340a1541c8599111f29c1e1e061265b4af93ea1f274ad78a121541d9eb1101ba37f55c436cc668ed1ac18d23d6c66318808080801070c0a0aefe9a34',
+  9007199254740991: '0a8a010a02d1562208d46d1188196e3ee54088deb1fe9a345a6c080112680a2d747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e5472616e73666572436f6e747261637412370a1541c8599111f29c1e1e061265b4af93ea1f274ad78a121541d9eb1101ba37f55c436cc668ed1ac18d23d6c66318ffffffffffffff0f70c0a0aefe9a34'
+};
+
 const chain = 'TRX';
 const createParams = f => ({
   chain,
@@ -71,6 +81,46 @@ describe('TRX Transactions', function() {
 
     it('should encode the synthetic transfer', () => {
       expect(Transactions.create(createParams(SYNTHETIC))).to.equal(SYNTHETIC.unsignedTx);
+    });
+
+    it('should encode large safe amounts given as number, string or bigint', () => {
+      for (const [amount, tx] of Object.entries(LARGE_AMOUNTS)) {
+        for (const given of [Number(amount), amount, BigInt(amount)]) {
+          expect(Transactions.create(createParams({ ...SYNTHETIC, amount: given }))).to.equal(tx);
+        }
+      }
+    });
+
+    it('should match the bytes tronweb 6.5.2 encodes from the same fields', () => {
+      const pkg = JSON.parse(readFileSync(require.resolve('../../package.json'), 'utf8'));
+      expect(pkg.dependencies.tronweb).to.equal('6.5.2');
+      const json = (owner, to, amount) => ({
+        raw_data: {
+          ref_block_bytes: 'd156',
+          ref_block_hash: 'd46d1188196e3ee5',
+          expiration: 1793950773000,
+          timestamp: 1793950715968,
+          contract: [{
+            type: 'TransferContract',
+            parameter: { type_url: 'type.googleapis.com/protocol.TransferContract', value: { owner_address: owner, to_address: to, amount } }
+          }]
+        }
+      });
+      const sdk = j => Buffer.from(txJsonToPb(j).serializeBinary()).toString('hex');
+      const owner = '41c8599111f29c1e1e061265b4af93ea1f274ad78a';
+      const to = '41d9eb1101ba37f55c436cc668ed1ac18d23d6c663';
+      expect(sdk(json('41ce8a0cf0c16d48bcf22825f6053248df653c89ca', to, 1))).to.equal(DOC_TRANSFER.tx);
+      expect(sdk(json(owner, to, SYNTHETIC.amount))).to.equal(SYNTHETIC.unsignedTx);
+      for (const [amount, tx] of Object.entries(LARGE_AMOUNTS)) {
+        expect(sdk(json(owner, to, Number(amount)))).to.equal(tx);
+      }
+    });
+
+    it('should reject amounts tronweb would encode without complaint', () => {
+      // tronweb encodes 0, negatives and amounts past 2^53 as given; create() must refuse them first.
+      for (const amount of [0, -1, '-1', -1n, 2 ** 53, '9007199254740992', 2n ** 53n, '1e6', '0x10', ' 1', '1.0', 'abc', null, undefined]) {
+        expect(() => Transactions.create(createParams({ ...SYNTHETIC, amount })), String(amount)).to.throw(/amount/);
+      }
     });
 
     it('should accept a single recipient only', () => {
