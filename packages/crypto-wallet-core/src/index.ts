@@ -9,6 +9,7 @@ import * as System from '@solana-program/system';
 import * as Token from '@solana-program/token';
 import * as HDKey from 'ed25519-hd-key';
 import { ethers } from 'ethers';
+import { TronWeb } from 'tronweb';
 import Web3 from 'web3';
 import * as xrpl from 'xrpl';
 import { Constants } from './constants';
@@ -42,6 +43,7 @@ export {
   Web3,
   SolKit,
   SolanaProgram,
+  TronWeb,
   Constants,
   xrpl,
   Utils

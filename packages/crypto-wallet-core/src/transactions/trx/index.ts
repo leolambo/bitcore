@@ -1,9 +1,10 @@
 import { createHash } from 'crypto';
 import BitcoreLib from '@bitpay-labs/bitcore-lib';
 import { ethers } from 'ethers';
+import { txJsonToPb } from 'tronweb/utils';
 import { TrxDeriver } from '../../derivation/trx';
 import { TrxValidation } from '../../validation/trx';
-import { WIRE_BYTES, WIRE_VARINT, bytesField, decodeFields, only, toSafeNumber, varintField } from './protobuf';
+import { WIRE_BYTES, WIRE_VARINT, bytesField, decodeFields, only, toSafeNumber } from './protobuf';
 import {
   ANY_TYPE_URL,
   ANY_VALUE,
@@ -31,8 +32,10 @@ import type { Key } from '../../types/derivation';
  * from java-tron's Tron.proto, hex encoded. The txid and the signing hash are both sha256(raw_data).
  * Signatures are 65 bytes, r || s || v with v in {0, 1}.
  *
- * raw_data is encoded once, in create(), and afterwards only ever copied byte for byte: decoding
- * reads it but nothing re-encodes it, so signing cannot change the signed fields.
+ * raw_data is encoded once, in create(), by tronweb's protobuf encoder (pinned to 6.5.2), and
+ * afterwards only ever copied byte for byte: decoding reads it but nothing re-encodes it, so signing
+ * cannot change the signed fields. tronweb encodes zero, negative and over-2^53 amounts without
+ * complaint, so create() validates every field before handing it over.
  */
 
 const SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141n;
@@ -45,11 +48,30 @@ export class TRXTxProvider {
   private deriver = new TrxDeriver();
   private validation = new TrxValidation();
 
-  private addressToBytes(address: string, name: string): Buffer {
+  /** The 21-byte 41-prefixed hex form tronweb's encoder takes. */
+  private addressToHex(address: string, name: string): string {
     if (!this.validation.validateAddress('mainnet', address)) {
       throw new Error(`Invalid TRX ${name} address: ${address}`);
     }
-    return Buffer.from(BitcoreLib.encoding.Base58Check.decode(address));
+    return Buffer.from(BitcoreLib.encoding.Base58Check.decode(address)).toString('hex');
+  }
+
+  /** Whole sun as a safe integer. Strings must be plain decimal digits. */
+  private parseAmount(amount: unknown): number {
+    let value: bigint;
+    if (typeof amount === 'bigint') {
+      value = amount;
+    } else if (typeof amount === 'number' && Number.isSafeInteger(amount)) {
+      value = BigInt(amount);
+    } else if (typeof amount === 'string' && /^[0-9]+$/.test(amount)) {
+      value = BigInt(amount);
+    } else {
+      throw new Error(`Invalid TRX amount: ${amount}`);
+    }
+    if (value <= 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`Invalid TRX amount: ${amount}`);
+    }
+    return Number(value);
   }
 
   private bytesToAddress(bytes: Buffer): string {
@@ -106,16 +128,7 @@ export class TRXTxProvider {
       throw new Error('TRX transfers need exactly one recipient');
     }
     const { address, amount } = recipients[0];
-    let amountBig: bigint;
-    try {
-      if (typeof amount === 'number' && !Number.isSafeInteger(amount)) throw new Error();
-      amountBig = BigInt(amount);
-    } catch {
-      throw new Error(`Invalid TRX amount: ${amount}`);
-    }
-    if (amountBig <= 0n || amountBig > BigInt(Number.MAX_SAFE_INTEGER)) {
-      throw new Error(`Invalid TRX amount: ${amount}`);
-    }
+    const sun = this.parseAmount(amount);
     if (typeof refBlockBytes !== 'string' || !/^[0-9a-f]{4}$/i.test(refBlockBytes)) {
       throw new Error('refBlockBytes must be 2 bytes of hex');
     }
@@ -129,26 +142,33 @@ export class TRXTxProvider {
       throw new Error('expiration must be an integer (ms) after timestamp');
     }
 
-    const transfer = Buffer.concat([
-      bytesField(TRANSFER_OWNER, this.addressToBytes(from, 'from')),
-      bytesField(TRANSFER_TO, this.addressToBytes(address, 'recipient')),
-      varintField(TRANSFER_AMOUNT, amountBig)
-    ]);
-    const contract = Buffer.concat([
-      varintField(CONTRACT_TYPE, TRANSFER_CONTRACT),
-      bytesField(CONTRACT_PARAMETER, Buffer.concat([
-        bytesField(ANY_TYPE_URL, Buffer.from(TRANSFER_CONTRACT_TYPE_URL)),
-        bytesField(ANY_VALUE, transfer)
-      ]))
-    ]);
-    const raw = Buffer.concat([
-      bytesField(RAW_REF_BLOCK_BYTES, Buffer.from(refBlockBytes, 'hex')),
-      bytesField(RAW_REF_BLOCK_HASH, Buffer.from(refBlockHash, 'hex')),
-      varintField(RAW_EXPIRATION, expiration),
-      bytesField(RAW_CONTRACT, contract),
-      varintField(RAW_TIMESTAMP, timestamp)
-    ]);
-    return bytesField(TX_RAW_DATA, raw).toString('hex');
+    const pb = txJsonToPb({
+      raw_data: {
+        ref_block_bytes: refBlockBytes.toLowerCase(),
+        ref_block_hash: refBlockHash.toLowerCase(),
+        expiration,
+        timestamp,
+        contract: [{
+          type: 'TransferContract',
+          parameter: {
+            type_url: TRANSFER_CONTRACT_TYPE_URL,
+            value: {
+              owner_address: this.addressToHex(from, 'from'),
+              to_address: this.addressToHex(address, 'recipient'),
+              amount: sun
+            }
+          }
+        }]
+      }
+    });
+    const tx = Buffer.from(pb.serializeBinary()).toString('hex');
+    // Read it back so a change in what tronweb emits fails here, not at the node.
+    const d = this.decode(tx);
+    if (d.from !== from || d.to !== address || d.amount !== sun || d.expiration !== expiration || d.timestamp !== timestamp ||
+      d.refBlockBytes !== refBlockBytes.toLowerCase() || d.refBlockHash !== refBlockHash.toLowerCase()) {
+      throw new Error('TRX encoder produced unexpected bytes');
+    }
+    return tx;
   }
 
   /** Reads a native TRX transfer. Throws for any other contract type. */
