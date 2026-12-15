@@ -14,7 +14,7 @@ import Moralis from 'moralis';
 import { singleton } from 'preconditions';
 import _request from 'request';
 import 'source-map-support/register';
-import Uuid from 'uuid';
+import { v4 as uuidv4 } from 'uuid';
 import { version } from '../../package.json';
 import config from '../config';
 import { serverMessages as deprecatedServerMessage } from '../deprecated-serverMessages';
@@ -99,6 +99,16 @@ let blockchainExplorerOpts;
 let messageBroker: MessageBroker;
 let fiatRateService: FiatRateService;
 let serviceVersion: string;
+
+/**
+ * Passes ClientErrors through. Logs anything else and replaces it with a generic error, so
+ * storage and other internal details do not reach the client.
+ */
+function toClientError(action: string, err) {
+  if (!err || err instanceof ClientError) return err;
+  logger.error(`Error ${action}:`, err);
+  return new Error('Internal server error');
+}
 
 interface IAddress {
   coin: string;
@@ -616,10 +626,19 @@ export class WalletService implements IWalletService {
     let pubKey;
 
     // Validate before applying defaults or calling helpers that assume strings.
-    for (const field of ['chain', 'coin', 'network']) {
+    // Ids are also used in storage queries, where an object would act as a query operator,
+    // and the remaining fields are stored on the wallet as given.
+    for (const field of [
+      'chain', 'coin', 'network', 'id', 'tssKeyId', 'tssKeygenCopayerId',
+      'name', 'hardwareSourcePublicKey', 'clientDerivedPublicKey'
+    ]) {
       if (opts[field] != null && typeof opts[field] !== 'string') {
         return cb(new ClientError(`Invalid ${field}`));
       }
+    }
+    // A string or array would pass the TSS version range check by coercion.
+    if (opts.tssVersion != null && typeof opts.tssVersion !== 'number') {
+      return cb(new ClientError('Invalid tssVersion'));
     }
 
     opts.coin = opts.coin || Defaults.COIN;
@@ -1146,8 +1165,7 @@ export class WalletService implements IWalletService {
     try {
       wallet.addCopayerRequestKey(copayer.id, opts.requestPubKey, opts.signature, opts.restrictions, opts.name);
     } catch (err) {
-      logger.error('Error adding copayer request key:', err);
-      return cb(new Error('Internal server error'));
+      return cb(err);
     }
 
     this.storage.storeWalletAndUpdateCopayersLookup(wallet, err => {
@@ -1173,7 +1191,18 @@ export class WalletService implements IWalletService {
    * @param {string} opts.name  (name for the new access)
    */
   addAccess(opts, cb) {
+    const reply = cb;
+    cb = (err, result?) => reply(toClientError('adding access', err), result);
+
     if (!checkRequired(opts, ['copayerId', 'requestPubKey', 'signature'], cb)) return;
+    // These are stored on the copayer's new request key as given.
+    for (const field of ['requestPubKey', 'signature']) {
+      if (typeof opts[field] !== 'string') return cb(new ClientError(`Invalid ${field}`));
+    }
+    if (opts.name != null && typeof opts.name !== 'string') return cb(new ClientError('Invalid name'));
+    if (opts.restrictions != null && !WalletService._isValidRestrictions(opts.restrictions)) {
+      return cb(new ClientError('Invalid restrictions'));
+    }
 
     this.storage.fetchCopayerLookup(opts.copayerId).then(copayer => {
       if (!copayer) return cb(Errors.NOT_AUTHORIZED);
@@ -1229,6 +1258,21 @@ export class WalletService implements IWalletService {
     return true;
   }
 
+  /**
+   * Restrictions on a request key are stored but not read. They are documented as a string,
+   * and default to an empty object, so accept a string or a flat object with plain keys and
+   * primitive values. Keys must start with a letter and must not be toBSON: the BSON serializer
+   * throws on _bsontype and toBSON keys, and by then storeWalletAndUpdateCopayersLookup has
+   * already deleted the wallet's copayer lookups.
+   */
+  static _isValidRestrictions(restrictions) {
+    if (typeof restrictions === 'string') return true;
+    if (!restrictions || typeof restrictions !== 'object' || Array.isArray(restrictions)) return false;
+    return Object.entries(restrictions).every(([key, value]) =>
+      /^[A-Za-z]\w*$/.test(key) && key !== 'toBSON' && ['boolean', 'number', 'string'].includes(typeof value)
+    );
+  }
+
   static _getCopayerHash(name, xPubKey, requestPubKey) {
     return [name, xPubKey, requestPubKey].join('|');
   }
@@ -1240,6 +1284,9 @@ export class WalletService implements IWalletService {
     opts: JoinWalletOpts,
     cb: (err: ClientError | null, result?: { copayerId: string | null; wallet: Wallet }) => void
   ) {
+    const reply = cb;
+    cb = (err, result?) => reply(toClientError('joining wallet', err), result);
+
     // xPubKey is the canonical copayer identity in the current protocol. Alternate public-key
     // fields are ancillary metadata; supporting an xPubKey-less copayer requires a versioned
     // end-to-end identity protocol rather than a local identity fallback.
@@ -1251,7 +1298,19 @@ export class WalletService implements IWalletService {
     // xPubKey regardless of these two fields, so this doesn't restrict any flow this repo's
     // own client exercises - see the TSS-participant comment below for how that was confirmed.
     if (!checkRequired(opts, ['walletId', 'name', 'requestPubKey', 'copayerSignature', 'xPubKey'], cb)) return;
-    if (!opts.name) return cb(new ClientError('Invalid copayer name'));
+    if (!opts.name || typeof opts.name !== 'string') return cb(new ClientError('Invalid copayer name'));
+    // These are stored on the copayer as given. The signed copayer hash joins name, xPubKey and
+    // requestPubKey into one string, so the signature does not prove they are strings.
+    for (const field of ['xPubKey', 'requestPubKey', 'copayerSignature']) {
+      if (typeof opts[field] !== 'string') {
+        return cb(new ClientError(`Invalid ${field}`));
+      }
+    }
+    for (const field of ['hardwareSourcePublicKey', 'clientDerivedPublicKey', 'customData']) {
+      if (opts[field] != null && typeof opts[field] !== 'string') {
+        return cb(new ClientError(`Invalid ${field}`));
+      }
+    }
 
     opts.coin = opts.coin || Defaults.COIN;
     if (!opts.chain) {
@@ -1276,8 +1335,10 @@ export class WalletService implements IWalletService {
     }
 
     this.walletId = opts.walletId;
-    this._runLocked(cb, cb => {
-      this.storage.fetchWallet(opts.walletId, async (err, wallet) => {
+    this._runLocked(cb, lockedCb => {
+      // Called at most once, so a throw after a reply cannot answer the request twice.
+      const cb = _.once(lockedCb);
+      const onWallet = async (err, wallet) => {
         if (err) return cb(err);
         if (!wallet) return cb(Errors.WALLET_NOT_FOUND);
 
@@ -1339,6 +1400,12 @@ export class WalletService implements IWalletService {
         if (wallet.copayers.length == wallet.n) return cb(Errors.WALLET_FULL);
 
         this._addCopayerToWallet(wallet, opts, cb);
+      };
+
+      this.storage.fetchWallet(opts.walletId, (err, wallet) => {
+        // This runs inside a storage callback: an error thrown by onWallet would be unhandled
+        // and exit the process, and the wallet lock would stay held. Answer it here instead.
+        onWallet(err, wallet).catch(err => cb(err));
       });
     });
   }
@@ -4574,7 +4641,7 @@ export class WalletService implements IWalletService {
         if (!result) {
           const x = new Advertisement();
 
-          x.advertisementId = opts.advertisementId || Uuid.v4();
+          x.advertisementId = opts.advertisementId || uuidv4();
           x.name = opts.name;
           x.title = opts.title;
           x.country = opts.country;
