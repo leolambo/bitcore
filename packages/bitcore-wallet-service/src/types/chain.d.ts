@@ -45,10 +45,10 @@ export interface IChain {
   isSingleAddress(): boolean;
   supportsMultisig(): boolean;
   supportsThresholdsig(): boolean;
-  /** Defaults to true when a chain does not implement it. */
-  supportsTxProposals?(): boolean;
   /** Error to return when the chain has no explorer configured. Chains without it keep the generic error. */
   getMissingExplorerError?(): ClientError | undefined;
+  /** Chain-specific fields fixed at proposal creation and signed, e.g. TRON's reference block. */
+  getTxCreateFields?(server: WalletService, wallet: IWallet, opts: any): Promise<Record<string, unknown>>;
   notifyConfirmations(network: string): boolean;
   addSignaturesToBitcoreTx(
     tx: string,

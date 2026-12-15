@@ -376,6 +376,16 @@ describe('Utils', function() {
   // ─── displayFeeRate ──────────────────────────────────────────────────────────
 
   describe('displayFeeRate', function() {
+    it('should omit missing or non-finite fee rates', function() {
+      for (const feeRate of [null, undefined, NaN, 'NaN', Infinity]) {
+        assert.strictEqual(Utils.displayFeeRate('btc', feeRate), '');
+      }
+    });
+
+    it('should display a valid zero fee rate', function() {
+      assert.strictEqual(Utils.displayFeeRate('btc', 0), '0 sat/B');
+    });
+
     it('should display sat/kB chains as sat/B', function() {
       assert.strictEqual(Utils.displayFeeRate('btc', 1000), '1 sat/B');
     });

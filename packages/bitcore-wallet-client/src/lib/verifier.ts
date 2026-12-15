@@ -5,6 +5,7 @@ import {
   BitcoreLibLtc,
   Utils as CWCUtils,
   Validation as CWCValidation,
+  Deriver,
   Transactions,
   Web3
 } from '@bitpay-labs/crypto-wallet-core';
@@ -372,6 +373,37 @@ export class Verifier {
   }
 
   /**
+   * A TRX proposal is one native transfer from this wallet. The bytes this client will sign are rebuilt
+   * from the proposal and decoded, so the owner, recipient and amount checked here are the signed ones.
+   */
+  static checkTronTransfer(credentials, txp) {
+    if (txp.changeAddress || txp.escrowAddress) {
+      log.warn(`[TXP ${txp.id}] Unexpected change/escrow address on trx proposal`);
+      return false;
+    }
+    if (!Array.isArray(txp.outputs) || txp.outputs.length !== 1) {
+      log.warn(`[TXP ${txp.id}] TRX proposals must have exactly one output`);
+      return false;
+    }
+    try {
+      const xPubKey = credentials.xPubKey || credentials.publicKeyRing?.[0]?.xPubKey;
+      const ownAddress = Deriver.deriveAddress('TRX', credentials.network, xPubKey, 0, false);
+      const built = Utils.buildTx(txp).uncheckedSerialize();
+      if (built.length !== 1) return false;
+      const signed = Transactions.get({ chain: 'TRX' }).decode(built[0]);
+      const [output] = txp.outputs;
+      const ok = signed.from === ownAddress && txp.from === ownAddress
+        && signed.to === output.toAddress
+        && BigInt(signed.amount) === BigInt(output.amount);
+      if (!ok) log.warn(`[TXP ${txp.id}] TRX transfer does not match this wallet's proposal`);
+      return ok;
+    } catch (err) {
+      log.warn(`[TXP ${txp.id}] Could not verify TRX transfer: ${err.message}`);
+      return false;
+    }
+  }
+
+  /**
    * Checks the proposal carries the address fields this wallet expects for its chain. Account-based chains
    * have no change or escrow address, so they must carry neither. UTXO chains need a change address that is
    * ours (or sendMax), an escrow address on the wallets that can escrow, and any address present must be
@@ -382,6 +414,9 @@ export class Verifier {
    * @param {Object} txp - the transaction proposal
    */
   static checkProposalAddresses(credentials, chain, txp) {
+    if (Constants.TRON_CHAINS.includes(chain)) {
+      return this.checkTronTransfer(credentials, txp);
+    }
     const isAccountChain = [
       ...Constants.EVM_CHAINS,
       ...Constants.SVM_CHAINS,

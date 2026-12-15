@@ -5,6 +5,7 @@ import 'chai/register-should';
 import util from 'util';
 import sinon from 'sinon';
 import config from '../../src/config';
+import { Defaults } from '../../src/lib/common/defaults';
 import { Deriver } from '@bitpay-labs/crypto-wallet-core';
 import { Wallet } from '../../src/lib/model';
 import { WalletService } from '../../src/lib/server';
@@ -47,10 +48,33 @@ describe('TRX wallet service', function() {
   const withoutExplorer = (server: WalletService) => sinon.stub(server, '_getBlockchainExplorer').returns(undefined);
 
   describe('#getFeeLevels', function() {
-    it('should say TRX fee levels are not supported', async function() {
+    it('should price the single TRX level from the shared estimator and cache it', async function() {
       const { server } = await helpers.createAndJoinWallet(1, 1, { coin: 'trx' });
-      const err = await callErr(server, 'getFeeLevels', { chain: 'trx', network: 'livenet' });
-      err.should.include({ code: 'NOT_SUPPORTED', message: 'TRX fee levels are not supported yet' });
+      // The shared estimator samples nbBlocks 1..3 and caches only when every sample has a rate
+      const estimate = helpers.stubFeeLevels({ 1: 1000000 }, true, 'trx');
+      const levels = await call(server, 'getFeeLevels', { chain: 'trx', network: 'livenet' });
+      levels.should.deep.equal([{ level: 'normal', feePerKb: 1000000, nbBlocks: 1 }]);
+      estimate.firstCall.args[0].should.include({ chain: 'trx', network: 'livenet', nbBlocks: 1 });
+      const calls = estimate.callCount;
+      (await call(server, 'getFeeLevels', { chain: 'trx', network: 'livenet' })).should.deep.equal(levels);
+      estimate.callCount.should.equal(calls);
+    });
+
+    it('should fail explicitly, without a default rate, when there is no current TRX rate', async function() {
+      const { server } = await helpers.createAndJoinWallet(1, 1, { coin: 'trx' });
+      const outcomes = [
+        () => delete blockchainExplorer.estimateFee, // explorer without a fee provider
+        () => { blockchainExplorer.estimateFee = sinon.stub().callsArgWith(1, new Error('provider down')); },
+        () => helpers.stubFeeLevels({}, false, 'trx') // provider answers with no rate
+      ];
+      for (const setup of outcomes) {
+        setup();
+        const err = await callErr(server, 'getFeeLevels', { chain: 'trx', network: 'livenet' });
+        err.should.include({ code: 'FEE_RATE_UNAVAILABLE' });
+      }
+      // Nothing was cached, so a later answer is used as soon as the provider has one
+      helpers.stubFeeLevels({ 1: 1000000 }, false, 'trx');
+      (await call(server, 'getFeeLevels', { chain: 'trx', network: 'livenet' }))[0].feePerKb.should.equal(1000000);
     });
 
     it('should still return fee levels for other chains', async function() {
@@ -61,11 +85,58 @@ describe('TRX wallet service', function() {
     });
   });
 
+  describe('#createTx', function() {
+    it('should ask for a receive address instead of crashing when the wallet has none', async function() {
+      const { server } = await helpers.createAndJoinWallet(1, 1, { coin: 'trx' });
+      const err = await callErr(server, 'createTx', { outputs: [{ toAddress: 'TVqTEPUPiTxhzaSnD9xXEvarUQooLibkXM', amount: 1 }] });
+      err.message.should.match(/receive address/);
+    });
+  });
+
+  describe('#_getBlockchainTip', function() {
+    const tip = (server: WalletService, chain = 'trx', network = 'livenet') =>
+      util.promisify(server._getBlockchainTip).call(server, chain, network);
+
+    it('should return the block time with height and hash, and cache all three', async function() {
+      const { server } = await helpers.createAndJoinWallet(1, 1, { coin: 'trx' });
+      blockchainExplorer.getBlockchainHeight = sinon.stub().callsArgWith(0, null, 53590, 'ab'.repeat(32), 1793950713000);
+      (await tip(server)).should.deep.equal({ height: 53590, hash: 'ab'.repeat(32), time: 1793950713000 });
+      (await tip(server)).should.deep.equal({ height: 53590, hash: 'ab'.repeat(32), time: 1793950713000, cached: true });
+      blockchainExplorer.getBlockchainHeight.callCount.should.equal(1);
+    });
+
+    it('should keep _getBlockchainHeight answering height and hash from the same cache', async function() {
+      const { server } = await helpers.createAndJoinWallet(1, 1);
+      blockchainExplorer.getBlockchainHeight = sinon.stub().callsArgWith(0, null, 1000, 'hash');
+      const [height, hash] = await new Promise<any[]>((resolve, reject) =>
+        server._getBlockchainHeight('btc', 'livenet', (err, ...res) => (err ? reject(err) : resolve(res))));
+      height.should.equal(1000);
+      hash.should.equal('hash');
+      (await tip(server, 'btc')).should.deep.equal({ height: 1000, hash: 'hash', time: undefined, cached: true });
+      blockchainExplorer.getBlockchainHeight.callCount.should.equal(1);
+    });
+
+    it('should refetch the TRX tip once its short cache time has passed', async function() {
+      const { server } = await helpers.createAndJoinWallet(1, 1, { coin: 'trx' });
+      const clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['Date'] });
+      try {
+        blockchainExplorer.getBlockchainHeight = sinon.stub().callsArgWith(0, null, 53590, 'ab'.repeat(32), 1793950713000);
+        await tip(server);
+        clock.tick(Defaults.BLOCKHEIGHT_CACHE_TIME.trx + 1);
+        await tip(server);
+        blockchainExplorer.getBlockchainHeight.callCount.should.equal(2);
+      } finally {
+        clock.restore();
+      }
+    });
+  });
+
   describe('#getSendMaxInfo', function() {
-    it('should say TRX send max is not supported', async function() {
+    it('should fail closed on TRX send max without a TRX provider', async function() {
       const { server } = await helpers.createAndJoinWallet(1, 1, { coin: 'trx' });
       const err = await callErr(server, 'getSendMaxInfo', {});
-      err.should.include({ code: 'NOT_SUPPORTED', message: 'TRX transactions are not supported yet' });
+      err.should.include({ code: 'NOT_SUPPORTED' });
+      err.message.should.match(/no TRX provider/);
     });
 
     it('should still answer for other chains', async function() {
@@ -250,12 +321,13 @@ describe('TRX wallet service', function() {
       should.not.exist(server._getBlockchainExplorer('trx', 'livenet'));
     });
 
-    it('should say fee levels are not supported for nile and its testnet alias', async function() {
+    it('should estimate nile fee levels under nile for the testnet alias too', async function() {
       const server = await createTrxWallet('testnet');
+      const estimate = helpers.stubFeeLevels({ 1: 1000000 }, false, 'trx');
       for (const network of ['nile', 'testnet']) {
-        const err = await callErr(server, 'getFeeLevels', { chain: 'trx', network });
-        err.should.include({ code: 'NOT_SUPPORTED' });
+        (await call(server, 'getFeeLevels', { chain: 'trx', network }))[0].feePerKb.should.equal(1000000);
       }
+      estimate.args.every(([opts]) => opts.network === 'nile').should.equal(true);
     });
   });
 });

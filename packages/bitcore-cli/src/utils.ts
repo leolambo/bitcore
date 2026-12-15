@@ -296,19 +296,22 @@ export class Utils {
     }
   }
 
-  static displayFeeRate(chain: string, feeRate: number | string | bigint) {
+  static displayFeeRate(chain: string, feeRate: number | string | bigint | null | undefined) {
+    if (feeRate == null) return '';
+    const rate = Number(feeRate);
+    if (!Number.isFinite(rate)) return '';
     chain = chain.toLowerCase();
     const feeUnit = Utils.getFeeUnit(chain);
     switch (feeUnit) {
       case 'sat/kB':
-        return `${Number(feeRate) / 1000} sat/B`;
+        return `${rate / 1000} sat/B`;
       case 'gwei':
-        return `${Number(feeRate) / 1e9} Gwei`;
+        return `${rate / 1e9} Gwei`;
       case 'drops':
       case 'sun':
       case 'lamports':
       default:
-        return `${Number(feeRate)} ${feeUnit}`;
+        return `${rate} ${feeUnit}`;
     }
   }
 
