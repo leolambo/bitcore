@@ -84,6 +84,10 @@ export interface ISVMNetworkConfig extends INetworkConfig {
   provider?: IProvider;
 }
 
+export interface ITRXNetworkConfig extends INetworkConfig {
+  provider?: IProvider; // TRON full node HTTP API. Required: there is no default endpoint
+}
+
 export interface ConfigType {
   maxPoolSize: number;
   port: number;
@@ -97,7 +101,7 @@ export interface ConfigType {
   numWorkers: number;
 
   chains: {
-    [chain: string]: IChainConfig<IUtxoNetworkConfig | IEVMNetworkConfig | IXrpNetworkConfig | ISVMNetworkConfig>;
+    [chain: string]: IChainConfig<IUtxoNetworkConfig | IEVMNetworkConfig | IXrpNetworkConfig | ISVMNetworkConfig | ITRXNetworkConfig>;
   };
   aliasMapping: {
     chains: {

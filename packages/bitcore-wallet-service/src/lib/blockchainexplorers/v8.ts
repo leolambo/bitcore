@@ -622,6 +622,32 @@ export class V8 {
       .catch(cb);
   }
 
+  /** TRX fee parameters (sun) from the node. */
+  getTrxChainParameters(cb: (err: Error | null, result?: any) => void) {
+    this._getJson(this.baseUrl + '/chainparameters', cb);
+  }
+
+  /** TRX bandwidth the sender can still use and, with a recipient, whether that account is activated. */
+  getTrxResources(opts: { from: string; to?: string }, cb: (err: Error | null, result?: any) => void) {
+    const query = opts.to ? '?to=' + encodeURIComponent(opts.to) : '';
+    this._getJson(this.baseUrl + '/resources/' + encodeURIComponent(opts.from) + query, cb);
+  }
+
+  private _getJson(url: string, cb: (err: Error | null, result?: any) => void) {
+    this.request
+      .get(url, {})
+      .then(ret => {
+        let parsed;
+        try {
+          parsed = JSON.parse(ret);
+        } catch {
+          return cb(new Error(`Could not parse response from ${url}`));
+        }
+        return cb(null, parsed);
+      })
+      .catch(err => cb(err));
+  }
+
   getTxidsInBlock(blockHash: string, cb) {
     const url = this.baseUrl + '/tx/';
     const limit = 10_000;

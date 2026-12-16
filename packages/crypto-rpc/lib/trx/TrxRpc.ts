@@ -1,0 +1,213 @@
+import { Transactions, TronWeb, Validation } from '@bitpay-labs/crypto-wallet-core';
+
+/** Connection settings for a TRON full node's HTTP API. There is no default endpoint. */
+export interface TrxRpcConfig {
+  chain?: string;
+  protocol?: string;
+  host?: string;
+  port?: number | string;
+  /** Request timeout in ms (default 15000) */
+  timeout?: number;
+  /** Extra headers for every request, e.g. a provider API key */
+  headers?: Record<string, string>;
+  [key: string]: any;
+}
+
+export interface TrxTip {
+  height: number;
+  /** Block id: 8-byte block number followed by 24 bytes of the block hash */
+  hash: string;
+  /** Block time in ms, from the block header */
+  time: number;
+}
+
+export interface TrxChainParameters {
+  /** Sun per byte of bandwidth */
+  transactionFee: number;
+  createAccountFee: number;
+  createNewAccountFeeInSystemContract: number;
+  createNewAccountBandwidthRate: number;
+}
+
+export interface TrxAccountResources {
+  freeNetRemaining: number;
+  stakedNetRemaining: number;
+}
+
+export interface TrxTransaction {
+  txid: string;
+  blockHeight: number | null;
+  blockTime: number | null;
+  fee: number | null;
+  result: string | null;
+}
+
+const CHAIN_PARAMETERS: { [key in keyof TrxChainParameters]: string } = {
+  transactionFee: 'getTransactionFee',
+  createAccountFee: 'getCreateAccountFee',
+  createNewAccountFeeInSystemContract: 'getCreateNewAccountFeeInSystemContract',
+  createNewAccountBandwidthRate: 'getCreateNewAccountBandwidthRate'
+};
+
+const isWhole = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+const isHex32 = (x: unknown): x is string => typeof x === 'string' && /^[0-9a-f]{64}$/i.test(x);
+
+/**
+ * Native TRX over a TRON full node's HTTP API (/wallet/*), through TronWeb's HTTP provider.
+ *
+ * The node omits every field whose value is zero, so an omitted number reads as 0. Anything else that is
+ * not the expected shape is an error: this client never fills in a value the node did not give.
+ */
+export class TrxRpc {
+  config: TrxRpcConfig;
+  tronWeb: TronWeb;
+
+  constructor(config: TrxRpcConfig) {
+    const { protocol, host, port, timeout = 15000, headers } = config || {};
+    if (!protocol || !host || port == null || port === '') {
+      throw new Error('TRX RPC needs an explicit protocol, host and port');
+    }
+    if (!['http', 'https'].includes(protocol)) {
+      throw new Error('TRX RPC protocol must be http or https');
+    }
+    this.config = config;
+    const fullHost = `${protocol}://${host}:${port}`;
+    this.tronWeb = new TronWeb({ fullHost });
+    // Rebuilt to apply the timeout and headers; TronWeb's fullHost option takes neither
+    const provider = new this.tronWeb.providers.HttpProvider(fullHost, timeout, '', '', headers || {});
+    this.tronWeb.setFullNode(provider);
+    this.tronWeb.setSolidityNode(provider);
+  }
+
+  private async call(path: string, payload: object = {}, method: 'get' | 'post' = 'post'): Promise<any> {
+    const res: any = await this.tronWeb.fullNode.request(`wallet/${path}`, payload, method);
+    if (res == null || typeof res !== 'object' || Array.isArray(res)) {
+      throw new Error(`TRX node returned an unexpected ${path} response`);
+    }
+    if (res.Error) {
+      throw new Error(`TRX node ${path} failed: ${res.Error}`);
+    }
+    return res;
+  }
+
+  private checkAddress(address: string) {
+    if (!Validation.validateAddress('TRX', 'mainnet', address)) {
+      throw new Error(`Invalid TRX address: ${address}`);
+    }
+  }
+
+  /** Latest block. hash is the TRON block id. */
+  async getTip(): Promise<TrxTip> {
+    const block = await this.call('getnowblock');
+    const raw = block.block_header?.raw_data || {};
+    const height = raw.number ?? 0;
+    if (!isWhole(height)) {
+      throw new Error('TRX node returned a block without a valid number');
+    }
+    if (!isHex32(block.blockID) || block.blockID.slice(0, 16).toLowerCase() !== height.toString(16).padStart(16, '0')) {
+      throw new Error('TRX node returned an invalid block id');
+    }
+    if (!isWhole(raw.timestamp)) {
+      throw new Error('TRX node returned a block without a block time');
+    }
+    return { height, hash: block.blockID.toLowerCase(), time: raw.timestamp };
+  }
+
+  /** Account balance in sun; an account that does not exist yet has none. */
+  async getAccountInfo({ address }: { address: string }) {
+    this.checkAddress(address);
+    const account = await this.call('getaccount', { address, visible: true });
+    const activated = Object.keys(account).length > 0;
+    const balance = account.balance ?? 0;
+    if (!isWhole(balance)) {
+      throw new Error('TRX node returned an invalid balance');
+    }
+    return { address, balance, activated };
+  }
+
+  async getBalance({ address }: { address: string }): Promise<number> {
+    return (await this.getAccountInfo({ address })).balance;
+  }
+
+  /** Bandwidth the account can still use now, from its daily free allowance and from staking. */
+  async getAccountResources({ address }: { address: string }): Promise<TrxAccountResources> {
+    this.checkAddress(address);
+    const r = await this.call('getaccountresource', { address, visible: true });
+    const field = (k: string) => {
+      const v = r[k] ?? 0;
+      if (!isWhole(v)) throw new Error(`TRX node returned an invalid resource value for ${k}`);
+      return v;
+    };
+    return {
+      freeNetRemaining: Math.max(0, field('freeNetLimit') - field('freeNetUsed')),
+      stakedNetRemaining: Math.max(0, field('NetLimit') - field('NetUsed'))
+    };
+  }
+
+  async getChainParameters(): Promise<TrxChainParameters> {
+    const res = await this.call('getchainparameters', {}, 'get');
+    if (!Array.isArray(res.chainParameter)) {
+      throw new Error('TRX node returned no chain parameters');
+    }
+    const out = {} as TrxChainParameters;
+    for (const [name, key] of Object.entries(CHAIN_PARAMETERS)) {
+      const entry = res.chainParameter.find(p => p?.key === key);
+      if (!entry) throw new Error(`TRX node did not return chain parameter ${key}`);
+      const value = entry.value ?? 0;
+      if (!isWhole(value)) throw new Error(`TRX node returned an invalid ${key}`);
+      out[name] = value;
+    }
+    return out;
+  }
+
+  /** Bandwidth price as sun per kB, the unit wallets use for fee rates. */
+  async estimateFee(): Promise<number> {
+    return (await this.getChainParameters()).transactionFee * 1000;
+  }
+
+  /** Broadcasts the signed transaction byte for byte and returns its txid. */
+  async sendRawTransaction({ rawTx }: { rawTx: string }): Promise<string> {
+    if (typeof rawTx !== 'string' || !/^([0-9a-f]{2})+$/i.test(rawTx)) {
+      throw new Error('TRX raw transaction must be hex');
+    }
+    let txid: string;
+    try {
+      txid = Transactions.getHash({ chain: 'TRX', tx: rawTx });
+    } catch {
+      throw new Error('Not a TRX transaction');
+    }
+    const res = await this.call('broadcasthex', { transaction: rawTx });
+    if (res.result !== true) {
+      const message = typeof res.message === 'string' && /^([0-9a-f]{2})+$/i.test(res.message)
+        ? Buffer.from(res.message, 'hex').toString('utf8')
+        : res.message;
+      throw new Error(`TRX broadcast rejected: ${res.code || 'UNKNOWN'}: ${message || 'no reason given'}`);
+    }
+    if (typeof res.txid !== 'string' || res.txid.toLowerCase() !== txid) {
+      throw new Error('TRX node returned a txid that does not match the transaction');
+    }
+    return txid;
+  }
+
+  /** null when the node does not know the transaction; block fields are null until it is mined. */
+  async getTransaction({ txid }: { txid: string }): Promise<TrxTransaction | null> {
+    if (!isHex32(txid)) {
+      throw new Error('Invalid TRX txid');
+    }
+    const tx = await this.call('gettransactionbyid', { value: txid });
+    if (!tx.txID) return null;
+    const info = await this.call('gettransactioninfobyid', { value: txid });
+    const mined = isWhole(info.blockNumber);
+    return {
+      txid: tx.txID,
+      blockHeight: mined ? info.blockNumber : null,
+      blockTime: mined && isWhole(info.blockTimeStamp) ? info.blockTimeStamp : null,
+      fee: mined ? info.fee ?? 0 : null,
+      result: tx.ret?.[0]?.contractRet ?? null
+    };
+  }
+
+  async validateAddress({ address }: { address: string }): Promise<boolean> {
+    return Validation.validateAddress('TRX', 'mainnet', address);
+  }
+}
