@@ -13,7 +13,8 @@ export function loadModules(params: Partial<ChainNetwork> = {}) {
     DOGE: './dogecoin',
     LTC: './litecoin',
     XRP: './ripple',
-    SOL: './solana'
+    SOL: './solana',
+    TRX: './tron'
   };
   const chains = params.chain ? [params.chain] : Config.chains();
 
