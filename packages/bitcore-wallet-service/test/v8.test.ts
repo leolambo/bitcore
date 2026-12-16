@@ -340,6 +340,64 @@ describe('V8', () => {
     });
   });
 
+  describe('TRX fee data', () => {
+    const FROM = 'TT2EJzXYc2868EJDQgyDLYjh6QNb6MViHc';
+    const TO = 'TKcEU8ekq2ZoFzLSGFYCUY6aocJBX9X31b';
+    const makeBE = (get: sinon.SinonStub) => new V8({
+      chain: 'trx',
+      network: 'livenet',
+      url: 'http://dummy/',
+      apiPrefix: 'dummyPath',
+      userAgent: 'testAgent',
+      request: { get } as unknown as typeof request,
+    });
+
+    it('should get chain parameters', (done) => {
+      const params = { transactionFee: 1000, createAccountFee: 100000, createNewAccountFeeInSystemContract: 1000000, createNewAccountBandwidthRate: 1 };
+      const get = sinon.stub().resolves(JSON.stringify(params));
+      makeBE(get).getTrxChainParameters((err, res) => {
+        should.not.exist(err);
+        res.should.deep.equal(params);
+        get.firstCall.args[0].should.equal('http://dummy/dummyPath/TRX/mainnet/chainparameters');
+        return done();
+      });
+    });
+
+    it('should get sender resources and recipient activation', (done) => {
+      const body = { freeNetRemaining: 4700, stakedNetRemaining: 0, recipientActivated: false };
+      const get = sinon.stub().resolves(JSON.stringify(body));
+      makeBE(get).getTrxResources({ from: FROM, to: TO }, (err, res) => {
+        should.not.exist(err);
+        res.should.deep.equal(body);
+        get.firstCall.args[0].should.equal(`http://dummy/dummyPath/TRX/mainnet/resources/${FROM}?to=${TO}`);
+        return done();
+      });
+    });
+
+    it('should ask for sender resources alone without a recipient', (done) => {
+      const get = sinon.stub().resolves(JSON.stringify({ freeNetRemaining: 1, stakedNetRemaining: 2 }));
+      makeBE(get).getTrxResources({ from: FROM }, (err) => {
+        should.not.exist(err);
+        get.firstCall.args[0].should.equal(`http://dummy/dummyPath/TRX/mainnet/resources/${FROM}`);
+        return done();
+      });
+    });
+
+    it('should pass on request and parse errors', (done) => {
+      const get = sinon.stub();
+      get.onFirstCall().rejects(new Error('HTTP 500'));
+      get.onSecondCall().resolves('not json');
+      const be = makeBE(get);
+      be.getTrxChainParameters((err) => {
+        err.message.should.equal('HTTP 500');
+        be.getTrxResources({ from: FROM }, (err) => {
+          should.exist(err);
+          return done();
+        });
+      });
+    });
+  });
+
   describe('#estimatePriorityFee', () => {
     const makeBE = (get: sinon.SinonStub) => new V8({
       chain: 'eth',
