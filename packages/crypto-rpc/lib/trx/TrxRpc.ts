@@ -84,8 +84,13 @@ export class TrxRpc {
     if (res == null || typeof res !== 'object' || Array.isArray(res)) {
       throw new Error(`TRX node returned an unexpected ${path} response`);
     }
-    if (res.Error) {
-      throw new Error(`TRX node ${path} failed: ${res.Error}`);
+    // java-tron reports errors as { Error }; gateways in front of it (e.g. TronGrid) may answer 200 with their
+    // own error body. Only a broadcast answer carries a top-level message, alongside its result.
+    const status = Number(res.statusCode ?? res.StatusCode);
+    const failed = res.Error || res.error || res.Success === false || res.success === false || status >= 400 ||
+      (res.message !== undefined && res.result === undefined);
+    if (failed) {
+      throw new Error(`TRX node ${path} failed: ${res.Error || res.error || res.message || `status ${status}`}`);
     }
     return res;
   }
@@ -118,6 +123,9 @@ export class TrxRpc {
     this.checkAddress(address);
     const account = await this.call('getaccount', { address, visible: true });
     const activated = Object.keys(account).length > 0;
+    if (activated && account.address !== address) {
+      throw new Error(account.address ? 'TRX node answered for a different account' : 'TRX node returned an unexpected getaccount response');
+    }
     const balance = account.balance ?? 0;
     if (!isWhole(balance)) {
       throw new Error('TRX node returned an invalid balance');
@@ -195,7 +203,10 @@ export class TrxRpc {
       throw new Error('Invalid TRX txid');
     }
     const tx = await this.call('gettransactionbyid', { value: txid });
-    if (!tx.txID) return null;
+    if (Object.keys(tx).length === 0) return null;
+    if (typeof tx.txID !== 'string' || tx.txID.toLowerCase() !== txid.toLowerCase()) {
+      throw new Error(tx.txID ? 'TRX node answered for a different transaction' : 'TRX node returned an unexpected gettransactionbyid response');
+    }
     const info = await this.call('gettransactioninfobyid', { value: txid });
     const mined = isWhole(info.blockNumber);
     return {

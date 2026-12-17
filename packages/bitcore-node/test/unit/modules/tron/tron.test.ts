@@ -88,6 +88,33 @@ describe('TRX module', function() {
       expect(await csp.broadcastTransaction({ chain: 'TRX', network: 'regtest', rawTx: ['cd'] })).to.deep.equal(['bb'.repeat(32)]);
     });
 
+    // BWS reconciles a broadcast whose answer was lost (or a rebroadcast the node calls a duplicate) by looking
+    // the txid up here. TRX is not synced, so the lookup must go to the node.
+    it('looks a transaction up on the node', async function() {
+      const txid = 'cd'.repeat(32);
+      rpc.getTransaction.resolves({ txid, blockHeight: 1000, blockTime: 1_700_000_000_123, fee: 0, result: 'SUCCESS' });
+      expect(await csp.getTransaction({ chain: 'TRX', network: 'regtest', txId: txid })).to.deep.equal({
+        chain: 'TRX', network: 'regtest', txid, blockHeight: 1000, blockTime: '2023-11-14T22:13:20.123Z', fee: 0, result: 'SUCCESS'
+      });
+      expect(rpc.getTransaction.firstCall.args[0]).to.deep.equal({ txid });
+    });
+
+    it('reports a known transaction that is not mined yet with block height -1', async function() {
+      const txid = 'cd'.repeat(32);
+      rpc.getTransaction.resolves({ txid, blockHeight: null, blockTime: null, fee: null, result: null });
+      expect(await csp.getTransaction({ chain: 'TRX', network: 'regtest', txId: txid })).to.include({ txid, blockHeight: -1, blockTime: null });
+    });
+
+    it('returns nothing for a transaction the node does not know', async function() {
+      rpc.getTransaction.resolves(null);
+      expect(await csp.getTransaction({ chain: 'TRX', network: 'regtest', txId: 'cd'.repeat(32) })).to.equal(undefined);
+    });
+
+    it('passes on a failed lookup rather than reporting the transaction unknown', async function() {
+      rpc.getTransaction.rejects(new Error('TRX node gettransactionbyid failed: rate limit exceeded'));
+      await expectReject(csp.getTransaction({ chain: 'TRX', network: 'regtest', txId: 'cd'.repeat(32) }), /rate limit/);
+    });
+
     it('returns an address balance as confirmed', async function() {
       rpc.getBalance.resolves(42);
       expect(await csp.getBalanceForAddress({ chain: 'TRX', network: 'regtest', address: ADDRESS, args: {} }))
@@ -105,6 +132,13 @@ describe('TRX module', function() {
       rpc.getBalance.withArgs({ address: ADDRESS }).resolves(5).withArgs({ address: OTHER }).resolves(7);
       expect(await csp.getWalletBalance({ chain: 'TRX', network: 'regtest', wallet, args: {} }))
         .to.deep.equal({ confirmed: 12, unconfirmed: 0, balance: 12 });
+    });
+
+    it('fails the wallet balance when any address lookup fails, rather than leaving it out', async function() {
+      const wallet = { _id: new ObjectId(), chain: 'TRX', network: 'regtest' } as any;
+      sandbox.stub(csp, 'getWalletAddresses').resolves([{ address: ADDRESS }, { address: OTHER }] as any);
+      rpc.getBalance.withArgs({ address: ADDRESS }).resolves(5).withArgs({ address: OTHER }).rejects(new Error('TRX node getaccount failed: 429'));
+      await expectReject(csp.getWalletBalance({ chain: 'TRX', network: 'regtest', wallet, args: {} }), /429/);
     });
 
     it('returns the chain fee parameters', async function() {
