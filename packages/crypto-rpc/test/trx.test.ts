@@ -16,9 +16,9 @@ describe('TRX RPC', function() {
   this.timeout(5000);
   let server: http.Server;
   let port: number;
-  let requests: Array<{ method: string; path: string; body: any }>;
-  // path -> [status, body]; replaced per test
-  let routes: { [path: string]: [number, any] };
+  let requests: Array<{ method: string; path: string; body: any; headers: http.IncomingHttpHeaders }>;
+  // path -> [status, body], or 'hang' to never answer; replaced per test
+  let routes: { [path: string]: [number, any] | 'hang' };
 
   const rpc = () => new TrxRpc({ chain: 'TRX', protocol: 'http', host: '127.0.0.1', port });
   const unsignedTx = () => Transactions.create({
@@ -39,8 +39,10 @@ describe('TRX RPC', function() {
       req.on('data', c => chunks.push(c));
       req.on('end', () => {
         const raw = Buffer.concat(chunks).toString('utf8');
-        requests.push({ method: req.method!, path: req.url!, body: raw ? JSON.parse(raw) : undefined });
-        const [status, body] = routes[req.url!] || [404, { Error: 'no route' }];
+        requests.push({ method: req.method!, path: req.url!, body: raw ? JSON.parse(raw) : undefined, headers: req.headers });
+        const route = routes[req.url!] || [404, { Error: 'no route' }];
+        if (route === 'hang') return;
+        const [status, body] = route;
         res.writeHead(status, { 'content-type': 'application/json' });
         res.end(typeof body === 'string' ? body : JSON.stringify(body));
       });
@@ -50,6 +52,7 @@ describe('TRX RPC', function() {
   });
 
   afterEach(async function() {
+    server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   });
 
@@ -261,11 +264,92 @@ describe('TRX RPC', function() {
     });
   });
 
+  describe('provider failures', function() {
+    const ACCOUNT = '/wallet/getaccount';
+
+    it('rejects when throttled, and works again once the provider recovers', async function() {
+      const client = rpc();
+      routes[ACCOUNT] = [429, { Error: 'request rate exceeded the allowed_rps(15)' }];
+      await expectReject(client.getBalance({ address: FROM }), /429/);
+      routes[ACCOUNT] = [200, { address: FROM, balance: 7 }];
+      expect(await client.getBalance({ address: FROM })).to.equal(7);
+    });
+
+    it('rejects an auth failure and sends configured headers', async function() {
+      const client = new TrxRpc({ protocol: 'http', host: '127.0.0.1', port, headers: { 'TRON-PRO-API-KEY': 'test-key' } });
+      routes[ACCOUNT] = [401, { Success: false, Error: 'ApiKey not exists', StatusCode: 401 }];
+      await expectReject(client.getBalance({ address: FROM }), /401/);
+      expect(requests[0].headers['tron-pro-api-key']).to.equal('test-key');
+    });
+
+    it('rejects an outage (HTTP 5xx and a non-JSON page)', async function() {
+      routes[ACCOUNT] = [503, '<html>Service Unavailable</html>'];
+      await expectReject(rpc().getBalance({ address: FROM }), /503/);
+      routes['/wallet/getnowblock'] = [200, '<html>maintenance</html>'];
+      await expectReject(rpc().getTip(), /unexpected getnowblock response/);
+    });
+
+    it('rejects when the node cannot be reached', async function() {
+      const closed = new TrxRpc({ protocol: 'http', host: '127.0.0.1', port: await unusedPort() });
+      await expectReject(closed.getTip(), /ECONNREFUSED/);
+    });
+
+    it('times out a request that never answers', async function() {
+      routes[ACCOUNT] = 'hang';
+      const client = new TrxRpc({ protocol: 'http', host: '127.0.0.1', port, timeout: 200 });
+      await expectReject(client.getBalance({ address: FROM }), /timeout/);
+    });
+
+    // Gateways (TronGrid and others) can answer 200 with an error body. None of these may read as an
+    // account with no balance, empty bandwidth, or an unknown transaction.
+    const envelopes = [
+      { Success: false, Error: 'ApiKey not exists', StatusCode: 401 },
+      { error: 'rate limit exceeded' },
+      { statusCode: 429, message: 'Too Many Requests' },
+      { code: 'SERVER_BUSY', message: 'try again later' }
+    ];
+    for (const envelope of envelopes) {
+      const name = JSON.stringify(envelope);
+      it(`does not read ${name} as an account`, async function() {
+        routes[ACCOUNT] = [200, envelope];
+        await expectReject(rpc().getAccountInfo({ address: FROM }), /TRX node/);
+      });
+
+      it(`does not read ${name} as account resources`, async function() {
+        routes['/wallet/getaccountresource'] = [200, envelope];
+        await expectReject(rpc().getAccountResources({ address: FROM }), /TRX node/);
+      });
+
+      it(`does not read ${name} as an unknown transaction`, async function() {
+        routes['/wallet/gettransactionbyid'] = [200, envelope];
+        await expectReject(rpc().getTransaction({ txid: 'cd'.repeat(32) }), /TRX node/);
+      });
+    }
+
+    it('rejects an account answer for a different address', async function() {
+      routes[ACCOUNT] = [200, { address: TO, balance: 5 }];
+      await expectReject(rpc().getAccountInfo({ address: FROM }), /different account/);
+    });
+
+    it('rejects a transaction answer for a different txid', async function() {
+      routes['/wallet/gettransactionbyid'] = [200, { txID: 'ab'.repeat(32), ret: [{}] }];
+      await expectReject(rpc().getTransaction({ txid: 'cd'.repeat(32) }), /different transaction/);
+    });
+  });
+
   it('validates addresses', async function() {
     expect(await rpc().validateAddress({ address: FROM })).to.equal(true);
     expect(await rpc().validateAddress({ address: 'Tnope' })).to.equal(false);
   });
 });
+
+async function unusedPort() {
+  const probe = http.createServer();
+  await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
+  const { port } = probe.address() as AddressInfo;
+  await new Promise(resolve => probe.close(resolve));
+  return port;
+}
 
 async function expectReject(promise: Promise<unknown>, pattern: RegExp) {
   try {

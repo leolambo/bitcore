@@ -9,7 +9,8 @@ import type {
   GetBalanceForAddressParams,
   GetEstimateSmartFeeParams,
   GetWalletBalanceParams,
-  IChainStateService
+  IChainStateService,
+  StreamTransactionParams
 } from '../../../types/namespaces/ChainStateProvider';
 import type { TrxRpc } from '@bitpay-labs/crypto-rpc/lib/trx/TrxRpc';
 
@@ -66,6 +67,27 @@ export class TRXStateProvider extends InternalStateProvider implements IChainSta
       return txids;
     }
     return rpc.sendRawTransaction({ rawTx });
+  }
+
+  /**
+   * A transaction as the node knows it (blockHeight -1 until mined), or undefined if the node does not
+   * know it. BWS uses this to find out whether a broadcast it could not confirm reached the chain.
+   */
+  async getTransaction(params: StreamTransactionParams) {
+    const { network, txId } = params;
+    const tx = await this.getRpc(network).getTransaction({ txid: txId });
+    if (!tx) {
+      return undefined;
+    }
+    return {
+      chain: this.chain,
+      network,
+      txid: tx.txid,
+      blockHeight: tx.blockHeight ?? -1,
+      blockTime: tx.blockTime == null ? null : new Date(tx.blockTime).toISOString(),
+      fee: tx.fee,
+      result: tx.result
+    };
   }
 
   async getBalanceForAddress(params: GetBalanceForAddressParams) {
