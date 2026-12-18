@@ -1,4 +1,5 @@
 import { CryptoRpc } from '@bitpay-labs/crypto-rpc';
+import { Validation } from '@bitpay-labs/crypto-wallet-core';
 import { TrxRpc } from '@bitpay-labs/crypto-rpc/lib/trx/TrxRpc';
 import { expect } from 'chai';
 import express from 'express';
@@ -151,6 +152,56 @@ describe('TRX module', function() {
       await expectReject(csp.getWalletBalance({ chain: 'TRX', network: 'regtest', wallet, args: {} }), /429/);
     });
 
+    describe('TRC-20 balances', function() {
+      // A public mainnet contract address used only as a string; nothing is fetched
+      const TOKEN = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf';
+
+      it('returns an address token balance from balanceOf', async function() {
+        rpc.getTokenBalance.resolves(1_500_000n);
+        expect(await csp.getBalanceForAddress({ chain: 'TRX', network: 'regtest', address: ADDRESS, args: { tokenAddress: TOKEN } }))
+          .to.deep.equal({ confirmed: 1_500_000, unconfirmed: 0, balance: 1_500_000 });
+        expect(rpc.getTokenBalance.firstCall.args[0]).to.deep.equal({ address: ADDRESS, tokenAddress: TOKEN });
+        expect(rpc.getBalance.called).to.equal(false);
+      });
+
+      it('refuses a token balance a number cannot hold exactly', async function() {
+        rpc.getTokenBalance.resolves(2n ** 53n);
+        await expectReject(csp.getBalanceForAddress({ chain: 'TRX', network: 'regtest', address: ADDRESS, args: { tokenAddress: TOKEN } }), /exact/);
+      });
+
+      it('sums the wallet token balance exactly, and refuses a total past the largest exact number', async function() {
+        const wallet = { _id: new ObjectId(), chain: 'TRX', network: 'regtest' } as any;
+        sandbox.stub(csp, 'getWalletAddresses').resolves([{ address: ADDRESS }, { address: OTHER }] as any);
+        rpc.getTokenBalance.withArgs({ address: ADDRESS, tokenAddress: TOKEN }).resolves(BigInt(Number.MAX_SAFE_INTEGER) - 1n)
+          .withArgs({ address: OTHER, tokenAddress: TOKEN }).resolves(1n);
+        expect(await csp.getWalletBalance({ chain: 'TRX', network: 'regtest', wallet, args: { tokenAddress: TOKEN } }))
+          .to.deep.equal({ confirmed: Number.MAX_SAFE_INTEGER, unconfirmed: 0, balance: Number.MAX_SAFE_INTEGER });
+        expect(rpc.getBalance.called).to.equal(false);
+        rpc.getTokenBalance.withArgs({ address: OTHER, tokenAddress: TOKEN }).resolves(2n);
+        await expectReject(csp.getWalletBalance({ chain: 'TRX', network: 'regtest', wallet, args: { tokenAddress: TOKEN } }), /exact/);
+      });
+
+      it('refuses an invalid token address as a bad request, without asking the node', async function() {
+        for (const tokenAddress of ['', 'nope', '41' + 'ab'.repeat(20), TOKEN.slice(0, -1) + 'g', 5, [TOKEN]] as any[]) {
+          await expectReject(csp.getBalanceForAddress({ chain: 'TRX', network: 'regtest', address: ADDRESS, args: { tokenAddress } }), /invalid token address/);
+        }
+        expect(rpc.getTokenBalance.called).to.equal(false);
+      });
+
+      it('validates the token address with CWC for the request\'s network', async function() {
+        const validate = sandbox.spy(Validation, 'validateAddress');
+        rpc.getTokenBalance.resolves(1n);
+        await csp.getBalanceForAddress({ chain: 'TRX', network: 'regtest', address: ADDRESS, args: { tokenAddress: TOKEN } });
+        expect(validate.calledWith('TRX', 'regtest', TOKEN)).to.equal(true);
+      });
+
+      it('returns the token\'s name, symbol and decimals', async function() {
+        rpc.getTokenInfo.resolves({ name: 'Tether USD', symbol: 'USDT', decimals: 6 });
+        expect(await csp.getTokenInfo({ network: 'regtest', tokenAddress: TOKEN })).to.deep.equal({ name: 'Tether USD', symbol: 'USDT', decimals: 6 });
+        expect(rpc.getTokenInfo.firstCall.args[0]).to.deep.equal({ tokenAddress: TOKEN });
+      });
+    });
+
     it('returns the chain fee parameters', async function() {
       const params = { transactionFee: 10, createAccountFee: 100000, createNewAccountFeeInSystemContract: 0, createNewAccountBandwidthRate: 1 };
       rpc.getChainParameters.resolves(params);
@@ -203,6 +254,18 @@ describe('TRX module', function() {
       await request.get(`/api/TRX/regtest/resources/${ADDRESS}?to=Tnope`).expect(400);
       await request.get(`/api/TRX/regtest/resources/${ADDRESS}?to[]=x`).expect(400);
       expect(stub.called).to.equal(false);
+    });
+
+    it('serves token info, and refuses an invalid token address before asking the node', async function() {
+      const TOKEN = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf';
+      const stub = sandbox.stub(csp, 'getTokenInfo').resolves({ name: 'Tether USD', symbol: 'USDT', decimals: 6 });
+      const res = await request.get(`/api/TRX/regtest/token/${TOKEN}`).expect(200);
+      expect(res.body).to.deep.equal({ name: 'Tether USD', symbol: 'USDT', decimals: 6 });
+      expect(stub.firstCall.args[0]).to.deep.equal({ network: 'regtest', tokenAddress: TOKEN });
+      await request.get('/api/TRX/regtest/token/Tnope').expect(400);
+      await request.get(`/api/TRX/regtest/token/41${'ab'.repeat(20)}`).expect(400);
+      await request.get(`/api/TRX/regtest/token/${TOKEN.slice(0, -1)}g`).expect(400);
+      expect(stub.calledOnce).to.equal(true);
     });
 
     it('reports node failures as 500 without the stack', async function() {

@@ -1,11 +1,12 @@
 import { CryptoRpc } from '@bitpay-labs/crypto-rpc';
+import { Validation } from '@bitpay-labs/crypto-wallet-core';
 import { AdapterError, AdapterErrorCode, AllProvidersUnavailableError } from '../../../providers/chain-state/external/adapters/errors';
-import { TronGridAdapter } from '../../../providers/chain-state/external/adapters/trongrid';
+import { TronGridAdapter, TrxTokenReceiptLookup, TrxTokenTransferRecord } from '../../../providers/chain-state/external/adapters/trongrid';
 import { ExternalApiStream, MergedStream } from '../../../providers/chain-state/external/streams/apiStream';
 import { InternalStateProvider } from '../../../providers/chain-state/internal/internal';
 import { Config } from '../../../services/config';
 import { TransformWithEventPipe } from '../../../utils/streamWithEventPipe';
-import { TrxWalletTransactionsStream } from './history';
+import { TrxTokenWalletTransactionsStream, TrxWalletTransactionsStream, exactAmount } from './history';
 import type { IBlock } from '../../../types/Block';
 import type { ChainNetwork } from '../../../types/ChainNetwork';
 import type { ITRXNetworkConfig } from '../../../types/Config';
@@ -26,8 +27,9 @@ import type { Readable, Transform } from 'stream';
 const HISTORY_ADAPTERS = { trongrid: TronGridAdapter };
 
 /**
- * Native TRX, read live: tip, fee parameters, balances and broadcast from a TRON full node, and history from
- * an indexed provider (TronGrid). Nothing is synced. Wallet records (creation, addresses) are the shared ones.
+ * Native TRX and TRC-20 tokens, read live: tip, fee parameters, balances and broadcast from a TRON full node,
+ * and history from an indexed provider (TronGrid). Nothing is synced. Wallet records (creation, addresses) are
+ * the shared ones. A tokenAddress argument selects that TRC-20 token instead of TRX.
  */
 export class TRXStateProvider extends InternalStateProvider implements IChainStateService {
   private rpcs: { [network: string]: TrxRpc } = {};
@@ -68,12 +70,52 @@ export class TRXStateProvider extends InternalStateProvider implements IChainSta
     return this.historyProviders[network];
   }
 
-  /** Native transfers to or from an address, newest first, each with its confirmations at the node's tip. */
+  /**
+   * Transfers to or from an address, newest first, each with its confirmations at the node's tip: native, or
+   * with tokenAddress, every Transfer event of that token.
+   */
   async streamAddressTransactions(params: StreamAddressUtxosParams) {
     const { network, address, args = {} } = params;
-    refuseTokenFilter(args);
+    const tokenAddress = tokenAddressOf(args, network);
     const history = this.getHistoryProvider(network);
     const tip = await this.getRpc(network).getTip();
+    if (tokenAddress) {
+      const records = history.streamTokenTransfers({
+        chain: this.chain,
+        network,
+        address,
+        tokenAddress,
+        args: { limit: Number(args.limit) || 10, startBlock: args.startBlock, endBlock: args.endBlock }
+      }, this.receiptLookup(network, tokenAddress));
+      const tokenRows = pipeWithErrors(records, new TransformWithEventPipe({
+        objectMode: true,
+        transform(r: TrxTokenTransferRecord, _, done) {
+          try {
+            for (const t of r.transfers) {
+              if (t.from !== address && t.to !== address) continue;
+              this.push({
+                chain: r.chain,
+                network: r.network,
+                txid: r.txid,
+                blockHeight: r.blockHeight,
+                blockTime: r.blockTime,
+                blockTimeNormalized: r.blockTime,
+                tokenAddress: r.tokenAddress,
+                from: t.from,
+                to: t.to,
+                value: exactAmount(BigInt(t.value)),
+                fee: r.fee,
+                confirmations: tip.height - r.blockHeight + 1
+              });
+            }
+            done();
+          } catch (err) {
+            done(err as Error);
+          }
+        }
+      }));
+      return surfaceErrors(tokenRows);
+    }
     const transfers = history.streamTransfers({
       chain: this.chain,
       network,
@@ -100,15 +142,32 @@ export class TRXStateProvider extends InternalStateProvider implements IChainSta
     return surfaceErrors(rows);
   }
 
-  /** The wallet's native transfer history as BWS reads it: one JSON line per transaction. */
+  /**
+   * The wallet's history as BWS reads it, one JSON line each: per native transaction, or with tokenAddress, per
+   * Transfer event of that token.
+   */
   async streamWalletTransactions(params: StreamWalletTransactionsParams) {
     const { network, wallet, args = {} as any } = params;
-    refuseTokenFilter(args);
+    const tokenAddress = tokenAddressOf(args, network);
     const addresses = (await this.getWalletAddresses(wallet._id!)).map(a => a.address);
     if (addresses.length === 0) {
       throw new AdapterError('walletAddresses', AdapterErrorCode.INVALID_REQUEST, 'No addresses found for wallet');
     }
     const history = this.getHistoryProvider(network);
+    if (tokenAddress) {
+      const lookup = this.receiptLookup(network, tokenAddress);
+      const tokenSources = addresses.map(address => history.streamTokenTransfers({
+        chain: this.chain,
+        network,
+        address,
+        tokenAddress,
+        args: { startBlock: args.startBlock, endBlock: args.endBlock }
+      }, lookup));
+      const tokenMerged = ExternalApiStream.mergeStreams(tokenSources, new MergedStream());
+      const tokenLines = pipeWithErrors(tokenMerged, new TrxTokenWalletTransactionsStream(addresses));
+      (tokenLines as any).jsonl = true;
+      return surfaceErrors(tokenLines);
+    }
     const sources = addresses.map(address => history.streamTransfers({
       chain: this.chain,
       network,
@@ -175,30 +234,58 @@ export class TRXStateProvider extends InternalStateProvider implements IChainSta
     };
   }
 
+  /** Balance in sun, or with tokenAddress, in the token's smallest unit (balanceOf). */
   async getBalanceForAddress(params: GetBalanceForAddressParams) {
     const { network, address, args } = params;
     if (args?.time) {
       throw new Error('TRX balance at a past time is not supported');
+    }
+    const tokenAddress = tokenAddressOf(args || {}, network);
+    if (tokenAddress) {
+      const tokenBalance = exactAmount(await this.getRpc(network).getTokenBalance({ address, tokenAddress }), 'balance');
+      return { confirmed: tokenBalance, unconfirmed: 0, balance: tokenBalance };
     }
     const balance = await this.getRpc(network).getBalance({ address });
     return { confirmed: balance, unconfirmed: 0, balance };
   }
 
   async getWalletBalance(params: GetWalletBalanceParams) {
-    const { network, wallet } = params;
+    const { network, wallet, args } = params;
     if (wallet._id === undefined) {
       throw new Error('Wallet balance can only be retrieved for wallets with the _id property');
     }
+    const tokenAddress = tokenAddressOf(args || {}, network);
     const addresses = await this.getWalletAddresses(wallet._id);
     let total = 0n;
     for (const { address } of addresses) {
-      total += BigInt((await this.getBalanceForAddress({ chain: this.chain, network, address, args: {} })).balance);
+      total += BigInt((await this.getBalanceForAddress({ chain: this.chain, network, address, args: tokenAddress ? { tokenAddress } : {} })).balance);
+    }
+    if (tokenAddress) {
+      const tokenBalance = exactAmount(total, 'wallet balance');
+      return { confirmed: tokenBalance, unconfirmed: 0, balance: tokenBalance };
     }
     if (total > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new Error('TRX wallet balance is not an exact whole number of sun');
     }
     const balance = Number(total);
     return { confirmed: balance, unconfirmed: 0, balance };
+  }
+
+  /** A TRC-20 token's name, symbol and decimals, read from its contract. */
+  async getTokenInfo({ network, tokenAddress }: { network: string; tokenAddress: string }) {
+    return this.getRpc(network).getTokenInfo({ tokenAddress: tokenAddressOf({ tokenAddress }, network)! });
+  }
+
+  /** Reads a TRC-20 transaction's receipt from the node; a failure is the provider's, so history is not served. */
+  private receiptLookup(network: string, tokenAddress: string): TrxTokenReceiptLookup {
+    return async txid => {
+      try {
+        return await this.getRpc(network).getTokenTransfers({ txid, tokenAddress });
+      } catch (err: any) {
+        // TrxRpc's messages are its own, never the node's text
+        throw new AdapterError('TRX node', AdapterErrorCode.UPSTREAM, err?.message || 'receipt lookup failed');
+      }
+    };
   }
 
   async getChainParameters({ network }: { network: string }) {
@@ -218,13 +305,16 @@ export class TRXStateProvider extends InternalStateProvider implements IChainSta
 }
 
 /**
- * TRX history is native transfers only. A token filter is refused (400) rather than ignored, which would pass
- * native rows off as that token's history.
+ * The request's TRC-20 contract (Base58), if any. Anything else is refused (400) before any provider call,
+ * rather than ignored, which would pass native rows off as that token's.
  */
-function refuseTokenFilter(args: { tokenAddress?: unknown }) {
-  if (args.tokenAddress !== undefined) {
-    throw new AdapterError('TRX', AdapterErrorCode.INVALID_REQUEST, 'token history is not supported');
+function tokenAddressOf(args: { tokenAddress?: unknown }, network: string): string | undefined {
+  const { tokenAddress } = args;
+  if (tokenAddress === undefined) return undefined;
+  if (!Validation.validateAddress('TRX', network, tokenAddress)) {
+    throw new AdapterError('TRX', AdapterErrorCode.INVALID_REQUEST, 'invalid token address');
   }
+  return tokenAddress as string;
 }
 
 /** source.pipe(destination), with source's errors passed on to destination. */

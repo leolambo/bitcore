@@ -1,10 +1,10 @@
 import * as http from 'http';
-import { TronWeb } from '@bitpay-labs/crypto-wallet-core';
+import { TronWeb, Validation } from '@bitpay-labs/crypto-wallet-core';
 import { expect } from 'chai';
 import sinon from 'sinon';
 import config from '../../../src/config';
 import { AdapterError, AdapterErrorCode } from '../../../src/providers/chain-state/external/adapters/errors';
-import { TronGridAdapter, TrxTransfer } from '../../../src/providers/chain-state/external/adapters/trongrid';
+import { TronGridAdapter, TrxTokenReceipt, TrxTokenTransferRecord, TrxTransfer } from '../../../src/providers/chain-state/external/adapters/trongrid';
 
 // Synthetic transactions in TronGrid's v1 shape (GET /v1/accounts/{address}/transactions). Addresses are public
 // test-vector addresses; no value here comes from a live chain.
@@ -141,6 +141,15 @@ describe('TronGrid adapter', function() {
       expect(second).to.equal(first);
     });
 
+    it('takes native addresses in either form TronGrid may use: 41-prefixed hex (any case) or Base58', async function() {
+      const t = transfer(1);
+      t.raw_data.contract[0].parameter.value.owner_address = OTHER;
+      t.raw_data.contract[0].parameter.value.to_address = hex(WALLET).toUpperCase().replace(/^41/, '41');
+      respond = pages(page([t]));
+      const [out] = await read();
+      expect(out).to.include({ from: OTHER, to: WALLET });
+    });
+
     it('leaves out everything that is not a native transfer', async function() {
       respond = pages(page([transfer(1, { type: 'TransferAssetContract' }), transfer(2, { type: 'TriggerSmartContract' }), transfer(3)]));
       expect((await read()).map(t => t.txid)).to.deep.equal([txid(3)]);
@@ -246,6 +255,12 @@ describe('TronGrid adapter', function() {
       ['txID', t => delete t.txID],
       ['blockNumber', t => delete t.blockNumber],
       ['owner address', t => (t.raw_data.contract[0].parameter.value.owner_address = 'zz')],
+      // Native addresses: 41-prefixed hex or Base58 only
+      ['owner address as 0x hex', t => (t.raw_data.contract[0].parameter.value.owner_address = '0x' + hex(OTHER).slice(2))],
+      ['owner address with a non-hex character', t => (t.raw_data.contract[0].parameter.value.owner_address = hex(OTHER).slice(0, -1) + 'g')],
+      ['owner address in Base58 with a wrong checksum', t => (t.raw_data.contract[0].parameter.value.owner_address = OTHER.slice(0, -1) + 'N')],
+      ['owner address with another prefix', t => (t.raw_data.contract[0].parameter.value.owner_address = '42' + hex(OTHER).slice(2))],
+      ['recipient address of the wrong length', t => (t.raw_data.contract[0].parameter.value.to_address = hex(WALLET) + '00')],
       ['fee', t => (t.ret[0].fee = -1)]
     ] as Array<[string, (t: any) => void]>) {
       it(`fails on a transfer with a bad ${name}`, async function() {
@@ -255,5 +270,171 @@ describe('TronGrid adapter', function() {
         expect((await readError()).code).to.equal(AdapterErrorCode.UPSTREAM);
       });
     }
+  });
+  describe('TRC-20 transfers', function() {
+    // A public mainnet contract address used only as a string here; nothing is fetched
+    const TOKEN = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf';
+    const TIME = (n: number) => 1_700_000_000_000 + (1000 - n) * 3000;
+    const item = (n: number, opts: { from?: string; to?: string; value?: any; type?: string; token?: string; time?: number } = {}) => ({
+      transaction_id: txid(n),
+      token_info: { symbol: 'USDT', address: opts.token ?? TOKEN, decimals: 6, name: 'Tether USD' },
+      block_timestamp: opts.time ?? TIME(n),
+      from: opts.from ?? OTHER,
+      to: opts.to ?? WALLET,
+      type: opts.type ?? 'Transfer',
+      value: opts.value ?? '1000000'
+    });
+    // The node's receipts, by txid; a test edits them
+    let receipts: { [txid: string]: TrxTokenReceipt | null };
+    let receiptCalls: string[];
+    const receipt = (n: number, transfers: Array<{ from?: string; to?: string; value?: string }> = [{}], extra: Partial<TrxTokenReceipt> = {}): TrxTokenReceipt => ({
+      txid: txid(n),
+      blockHeight: 1000 - n,
+      blockTime: TIME(n),
+      fee: 345_000,
+      result: 'SUCCESS',
+      transfers: transfers.map(t => ({ from: t.from ?? OTHER, to: t.to ?? WALLET, value: t.value ?? '1000000' })),
+      ...extra
+    });
+    const getReceipt = async (id: string) => {
+      receiptCalls.push(id);
+      if (!(id in receipts)) throw new Error('unexpected receipt lookup');
+      return receipts[id];
+    };
+    const readTokens = (args: any = {}, tokenAddress = TOKEN, address = WALLET) => new Promise<TrxTokenTransferRecord[]>((resolve, reject) => {
+      const out: TrxTokenTransferRecord[] = [];
+      adapter().streamTokenTransfers({ chain: 'TRX', network: 'nile', address, tokenAddress, args }, getReceipt)
+        .on('data', d => out.push(d))
+        .on('error', reject)
+        .on('end', () => resolve(out));
+    });
+    const readTokensError = async (args: any = {}, tokenAddress = TOKEN) => {
+      try {
+        await readTokens(args, tokenAddress);
+      } catch (err) {
+        return err as AdapterError;
+      }
+      throw new Error('expected the stream to fail');
+    };
+
+    beforeEach(function() {
+      receipts = {};
+      receiptCalls = [];
+    });
+
+    it('asks TronGrid for confirmed transfers of that one contract, newest first', async function() {
+      respond = pages(page([]));
+      await readTokens();
+      const { url } = requests[0];
+      expect(url.pathname).to.equal(`/v1/accounts/${WALLET}/transactions/trc20`);
+      expect(url.searchParams.get('only_confirmed')).to.equal('true');
+      expect(url.searchParams.get('contract_address')).to.equal(TOKEN);
+      expect(url.searchParams.get('order_by')).to.equal('block_timestamp,desc');
+      expect(url.searchParams.get('limit')).to.equal('200');
+      expect(Number(url.searchParams.get('max_timestamp'))).to.be.a('number').and.be.greaterThan(0);
+    });
+
+    it('takes block, fee and the exact amounts from the receipt, and leaves out approvals', async function() {
+      const big = (2n ** 80n + 7n).toString();
+      receipts[txid(1)] = receipt(1, [{ from: WALLET, to: OTHER, value: big }]);
+      receipts[txid(2)] = receipt(2);
+      respond = pages(page([item(1, { from: WALLET, to: OTHER, value: big }), item(3, { type: 'Approval' }), item(2)]));
+      expect(await readTokens()).to.deep.equal([
+        { chain: 'TRX', network: 'nile', tokenAddress: TOKEN, txid: txid(1), blockHeight: 999, blockTime: new Date(TIME(1)), fee: 345_000, transfers: [{ from: WALLET, to: OTHER, value: big }] },
+        { chain: 'TRX', network: 'nile', tokenAddress: TOKEN, txid: txid(2), blockHeight: 998, blockTime: new Date(TIME(2)), fee: 345_000, transfers: [{ from: OTHER, to: WALLET, value: '1000000' }] }
+      ]);
+      expect(receiptCalls).to.deep.equal([txid(1), txid(2)]);
+    });
+
+    it('keeps every event of a transaction, identical ones included, and reads its receipt once', async function() {
+      receipts[txid(1)] = receipt(1, [{ value: '5' }, { value: '5' }]);
+      receipts[txid(2)] = receipt(2);
+      // TronGrid lists one item per event; items of one block can interleave
+      respond = pages(page([item(1, { value: '5' }), item(2), item(1, { value: '5' })]));
+      const out = await readTokens();
+      expect(out.map(r => [r.txid, r.transfers.length])).to.deep.equal([[txid(1), 2], [txid(2), 1]]);
+      expect(receiptCalls).to.deep.equal([txid(1), txid(2)]);
+    });
+
+    it('stops once a receipt is before startBlock, skips blocks after endBlock, and stops at the limit', async function() {
+      for (const n of [1, 2, 3, 4]) receipts[txid(n)] = receipt(n);
+      respond = (_i, _u, res) => send(res, 200, page([item(1), item(2), item(3), item(4)]));
+      expect((await readTokens({ startBlock: 997, endBlock: 998 })).map(r => r.txid)).to.deep.equal([txid(2), txid(3)]);
+      expect(receiptCalls).to.deep.equal([txid(1), txid(2), txid(3), txid(4)]);
+      expect((await readTokens({ limit: 1 })).map(r => r.txid)).to.deep.equal([txid(1)]);
+    });
+
+    it('follows the fingerprint across pages', async function() {
+      receipts[txid(1)] = receipt(1);
+      receipts[txid(2)] = receipt(2);
+      respond = pages(page([item(1)], 'fp-1'), page([item(2)]));
+      expect((await readTokens()).map(r => r.txid)).to.deep.equal([txid(1), txid(2)]);
+      expect(requests[1].url.searchParams.get('fingerprint')).to.equal('fp-1');
+    });
+
+    it('validates the token address with CWC for the stream\'s network', async function() {
+      const validate = sandbox.spy(Validation, 'validateAddress');
+      respond = pages(page([]));
+      await readTokens();
+      expect(validate.calledWith('TRX', 'nile', TOKEN)).to.equal(true);
+    });
+
+    it('refuses a token address that is not a Base58 TRON address, without asking TronGrid', async function() {
+      respond = pages(page([]));
+      for (const bad of ['41' + 'ab'.repeat(20), 'not-an-address', TronWeb.address.toHex(TOKEN), TOKEN.slice(0, -1) + 'g', 123, [TOKEN]] as any[]) {
+        const err = await readTokensError({}, bad);
+        expect(err.code).to.equal(AdapterErrorCode.INVALID_REQUEST);
+      }
+      expect(requests).to.have.length(0);
+    });
+
+    const failures: Array<[string, () => void, RegExp]> = [
+      ['an item of another contract', () => respond = pages(page([item(1, { token: OTHER })])), /another contract/],
+      ...['1.5', '-1', '0x10', '', '01', (2n ** 256n).toString()].map(value =>
+        [`value ${JSON.stringify(value)}`, () => respond = pages(page([item(1, { value })])), /value/] as [string, () => void, RegExp]),
+      ['a numeric value', () => respond = pages(page([item(1, { value: 5 })])), /value/],
+      ['a bad transaction_id', () => respond = pages(page([{ ...item(1), transaction_id: 'xyz' }])), /transaction_id/],
+      ['a bad from address', () => respond = pages(page([item(1, { from: 'zz' })])), /from/],
+      // TRC-20 items give Base58 addresses; any other form is not TronGrid's answer
+      ['a from address in hex', () => respond = pages(page([item(1, { from: hex(OTHER) })])), /from/],
+      ['a to address with a wrong checksum', () => respond = pages(page([item(1, { to: WALLET.slice(0, -1) + 'J' })])), /to/],
+      ['an item the receipt does not have', () => {
+        receipts[txid(1)] = receipt(1, [{ value: '999' }]);
+        respond = pages(page([item(1)]));
+      }, /receipt/],
+      ['a transaction the node has no block for', () => {
+        receipts[txid(1)] = null;
+        respond = pages(page([item(1)]));
+      }, /not in a block/],
+      ['a receipt from another block time', () => {
+        receipts[txid(1)] = receipt(1, [{}], { blockTime: TIME(1) + 3000 });
+        respond = pages(page([item(1)]));
+      }, /block time/],
+      ['a reverted receipt', () => {
+        receipts[txid(1)] = receipt(1, [{}], { result: 'REVERT' });
+        respond = pages(page([item(1)]));
+      }, /REVERT/]
+    ];
+    for (const [name, setup, message] of failures) {
+      it(`fails on ${name}`, async function() {
+        setup();
+        const err = await readTokensError();
+        expect(err).to.be.instanceOf(AdapterError);
+        expect(err.code).to.equal(AdapterErrorCode.UPSTREAM);
+        expect(err.message).to.match(message);
+      });
+    }
+
+    it('fails when the receipt lookup fails, with an error from the lookup', async function() {
+      respond = pages(page([item(1)]));
+      const err = await readTokensError();
+      expect(err).to.be.instanceOf(AdapterError);
+      expect(err.code).to.equal(AdapterErrorCode.UPSTREAM);
+    });
+
+    it('fails on throttling like native history', async function() {
+      respond = (_i, _u, res) => send(res, 429, {});
+      expect((await readTokensError()).code).to.equal(AdapterErrorCode.RATE_LIMIT);
+    });
   });
 });

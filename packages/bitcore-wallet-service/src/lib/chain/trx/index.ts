@@ -13,14 +13,14 @@ const SIGNATURE_FIELD_BYTES = 67;
 const isNonNegativeInteger = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const sumBig = (xs: Array<number | string | bigint | undefined>) => xs.reduce<bigint>((sum, x) => sum + BigInt(x || 0), 0n);
 /**
- * x (a number, bigint or digit string) as a number of sun, if a number holds it exactly (|x| <= 2^53 - 1);
- * throws otherwise rather than round.
+ * x (a number, bigint or digit string) as a number of sun (or of `unit`), if a number holds it exactly
+ * (|x| <= 2^53 - 1); throws otherwise rather than round.
  */
-const exactSun = (x: unknown, what: string): number => {
+const exactSun = (x: unknown, what: string, unit = 'sun'): number => {
   if (Number.isSafeInteger(x)) return x as number;
   const big = typeof x === 'bigint' ? x : typeof x === 'string' && /^-?\d+$/.test(x) ? BigInt(x) : undefined;
   if (big !== undefined && big >= BigInt(Number.MIN_SAFE_INTEGER) && big <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(big);
-  throw new Error(`TRX ${what} is not an exact whole number of sun`);
+  throw new Error(`TRX ${what} is not an exact whole number of ${unit}`);
 };
 
 /**
@@ -111,24 +111,34 @@ export class TrxChain implements IChain {
     return null;
   }
 
-  /** Explorer balance, with the amount and fee of pending proposals locked. */
-  getWalletBalance(server, wallet, _opts, cb) {
+  /**
+   * Explorer balance, with the amount and fee of pending proposals locked. With opts.tokenAddress, the TRC-20
+   * balance in the token's smallest unit, with only that token's pending amounts locked (fees are TRX).
+   */
+  getWalletBalance(server, wallet, opts, cb) {
     const bc = server._getBlockchainExplorer(wallet.chain || wallet.coin, wallet.network);
     if (!bc) {
       return cb(this.getMissingExplorerError());
     }
+    const tokenAddress = opts?.tokenAddress;
+    if (tokenAddress) {
+      wallet.tokenAddress = tokenAddress;
+    }
+    const unit = tokenAddress ? 'token units' : 'sun';
     bc.getBalance(wallet, (err, bcBalance) => {
       if (err) return cb(err);
-      server.getPendingTxs({}, (err, txps) => {
+      server.getPendingTxs(tokenAddress ? { tokenAddress } : {}, (err, txps) => {
         if (err) return cb(err);
         let balance: number, confirmed: number, locked: number;
         try {
-          balance = exactSun(bcBalance?.balance, 'balance');
-          confirmed = exactSun(bcBalance?.confirmed, 'confirmed balance');
+          balance = exactSun(bcBalance?.balance, 'balance', unit);
+          confirmed = exactSun(bcBalance?.confirmed, 'confirmed balance', unit);
           // An expired proposal can no longer be broadcast. getPendingTxs still returns it (and reconciles
           // accepted ones against the chain), but it reserves nothing.
           const live = txps.filter(txp => !txp.isExpired());
-          locked = exactSun(sumBig(live.flatMap(txp => [txp.amount, txp.fee])), 'locked amount');
+          locked = tokenAddress
+            ? exactSun(sumBig(live.filter(txp => txp.tokenAddress === tokenAddress).map(txp => txp.amount)), 'locked amount', unit)
+            : exactSun(sumBig(live.flatMap(txp => [txp.amount, txp.fee])), 'locked amount');
         } catch (err) {
           return cb(err);
         }

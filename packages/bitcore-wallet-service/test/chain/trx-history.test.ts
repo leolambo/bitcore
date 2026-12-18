@@ -61,16 +61,33 @@ describe('TRX wallet history framing', function() {
     failed.should.deep.include({ txid: txid(4), action: 'sent', error: 'OUT_OF_ENERGY', fees: 5 });
   });
 
-  // bitcore-node's 400 for a token filter on TRX history (respondWithError's JSON). The V8 client reads the body
-  // whatever the status, so it must come back as an error: there is no token history to cache.
+  // bitcore-node's 400 for an unusable token filter (respondWithError's JSON). The V8 client reads the body
+  // whatever the status, so it must come back as an error, with nothing to cache.
   it('fails on bitcore-node refusing a token filter, with no rows', async function() {
     try {
-      await getTransactions(['{"error":"Invalid request","message":"TRX: token history is not supported"}']);
+      await getTransactions(['{"error":"Invalid request","message":"TRX: invalid token address"}']);
     } catch (err) {
       err.message.should.match(/Invalid request/);
       return;
     }
     should.fail('expected an error');
+  });
+
+  // TRC-20 lines as bitcore-node writes them: one per Transfer event, so one transaction can have several
+  it('keeps every TRC-20 event of a transaction as an output, identical ones included', async function() {
+    const TOKEN = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf';
+    const tokenLine = (n: number, fields: object) => line(n, { fee: 345000, tokenAddress: TOKEN, ...fields });
+    const txs = await getTransactions([
+      tokenLine(1, { category: 'receive', satoshis: 5, from: OTHER, address: WALLET }),
+      tokenLine(1, { category: 'receive', satoshis: 5, from: OTHER, address: WALLET }),
+      tokenLine(2, { category: 'send', satoshis: -2000000, from: WALLET, address: OTHER }),
+      tokenLine(2, { category: 'send', satoshis: -7, from: WALLET, address: OTHER })
+    ]);
+    const [received, sent] = await normalize(txs, 100);
+    received.should.deep.include({ txid: txid(1), action: 'received', amount: 10, fees: 345000, confirmations: 2 });
+    received.outputs.should.deep.equal([{ address: WALLET, amount: 5 }, { address: WALLET, amount: 5 }]);
+    sent.should.deep.include({ txid: txid(2), action: 'sent', amount: 2000007, addressTo: OTHER });
+    sent.outputs.should.have.length(2);
   });
 
   it('refuses history the node could not finish', async function() {
