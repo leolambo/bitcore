@@ -255,6 +255,65 @@ describe('Chain TRX native send', function() {
       (await select({ totalAmount: AMOUNT + 267000, availableAmount: AMOUNT }) as any).code.should.equal('LOCKED_FUNDS');
     });
   });
+  // Sun past 2^53 cannot be held exactly as a number: refuse it rather than round a balance or fee
+  describe('exact amounts', function() {
+    const MAX = Number.MAX_SAFE_INTEGER;
+    const pending = (amount, fee) => ({ amount, fee, isExpired: () => false });
+    const balanceOf = (bcBalance, txps: any[] = []) => new Promise<any>(resolve => ChainService.getWalletBalance(
+      serverWith({ getBalance: sinon.stub().callsArgWith(1, null, bcBalance) }, {
+        getPendingTxs: (_opts, cb) => cb(null, txps),
+        storage: { fetchAddressesPage: (_w, _o, cb) => cb(null, []) }
+      }),
+      wallet, {}, (err, balance) => resolve({ err, balance })
+    ));
+
+    it('should keep representable balances as numbers, up to the largest exact one', async () => {
+      const { err, balance } = await balanceOf({ balance: MAX, confirmed: MAX }, [pending(MAX - 10, 10)]);
+      should.not.exist(err);
+      balance.should.include({ totalAmount: MAX, lockedAmount: MAX, availableAmount: 0 });
+    });
+
+    for (const [name, bcBalance] of [
+      ['a balance past 2^53', { balance: 2 ** 53, confirmed: 0 }],
+      ['a confirmed balance past 2^53', { balance: 0, confirmed: 2 ** 53 }],
+      ['a fractional balance', { balance: 1.5, confirmed: 1.5 }],
+      ['a decimal string balance', { balance: '5000000.5', confirmed: '5000000' }],
+      ['an exponent string balance', { balance: '5e6', confirmed: '5000000' }],
+      ['a digit string past 2^53', { balance: '9007199254740992', confirmed: '0' }]
+    ] as Array<[string, any]>) {
+      it(`should refuse ${name} from the explorer`, async () => {
+        (await balanceOf(bcBalance)).err.message.should.match(/exact/);
+      });
+    }
+
+    it('should read an exact digit string from the explorer as a number', async () => {
+      const { err, balance } = await balanceOf({ balance: '5000000', confirmed: '4000000' });
+      should.not.exist(err);
+      balance.should.include({ totalAmount: 5000000, totalConfirmedAmount: 4000000, availableAmount: 5000000 });
+    });
+
+    it('should refuse pending amounts that lock more than it can hold exactly', async () => {
+      (await balanceOf({ balance: 5, confirmed: 5 }, [pending(MAX, 1)])).err.message.should.match(/exact/);
+    });
+
+    const quoteWith = (params, resources) => ChainService.getFee(
+      serverWith(provider(resources, params)), wallet, { ...txpFields, outputs: [{ toAddress: TO, amount: AMOUNT }] });
+
+    it('should refuse a bandwidth fee past 2^53', async () => {
+      const err = await rejects(quoteWith({ ...PARAMS, transactionFee: 2 ** 50 }, { recipientActivated: true }));
+      err.message.should.match(/exact/);
+    });
+
+    it('should refuse an account creation fee past 2^53', async () => {
+      const err = await rejects(quoteWith({ ...PARAMS, createAccountFee: MAX, createNewAccountFeeInSystemContract: 1 }, { recipientActivated: false }));
+      err.message.should.match(/exact/);
+    });
+
+    it('should still quote the largest exact fee', async () => {
+      (await quoteWith({ ...PARAMS, createAccountFee: MAX - 1, createNewAccountFeeInSystemContract: 1 }, { recipientActivated: false })).fee.should.equal(MAX);
+    });
+  });
+
   describe('fee levels', function() {
     it('should keep the sampled point with the rate, as every chain does for fee sampling', () => {
       ChainService.convertFeePerKb('trx', 1, 1000000).should.deep.equal([1, 1000000]);

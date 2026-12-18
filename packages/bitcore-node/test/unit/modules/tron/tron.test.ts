@@ -134,6 +134,16 @@ describe('TRX module', function() {
         .to.deep.equal({ confirmed: 12, unconfirmed: 0, balance: 12 });
     });
 
+    it('keeps the wallet balance a number up to the largest exact one, and refuses a total past it', async function() {
+      const wallet = { _id: new ObjectId(), chain: 'TRX', network: 'regtest' } as any;
+      sandbox.stub(csp, 'getWalletAddresses').resolves([{ address: ADDRESS }, { address: OTHER }] as any);
+      rpc.getBalance.withArgs({ address: ADDRESS }).resolves(Number.MAX_SAFE_INTEGER - 1).withArgs({ address: OTHER }).resolves(1);
+      expect(await csp.getWalletBalance({ chain: 'TRX', network: 'regtest', wallet, args: {} }))
+        .to.deep.equal({ confirmed: Number.MAX_SAFE_INTEGER, unconfirmed: 0, balance: Number.MAX_SAFE_INTEGER });
+      rpc.getBalance.withArgs({ address: OTHER }).resolves(2);
+      await expectReject(csp.getWalletBalance({ chain: 'TRX', network: 'regtest', wallet, args: {} }), /exact/);
+    });
+
     it('fails the wallet balance when any address lookup fails, rather than leaving it out', async function() {
       const wallet = { _id: new ObjectId(), chain: 'TRX', network: 'regtest' } as any;
       sandbox.stub(csp, 'getWalletAddresses').resolves([{ address: ADDRESS }, { address: OTHER }] as any);

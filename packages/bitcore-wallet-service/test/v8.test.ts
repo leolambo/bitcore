@@ -136,6 +136,34 @@ describe('V8', () => {
       });
     });
 
+    // bitcore-node answers 200 and appends this marker when the upstream fails after the first row. Taking
+    // the rows before it as the full history would let the history cache skip the rest for good.
+    it('should fail on the mid-stream error marker instead of returning partial history', (done) => {
+      class Truncated {
+        listTransactions() {
+          return Readable.from([
+            '{ "txid": "txid1", "category": "receive", "satoshis": 5, "height": 123, "blockTime": "' + t + '" }\n',
+            '{"error": "An error occurred during data stream"}'
+          ]);
+        }
+      }
+      const be = new V8({
+        chain: 'trx',
+        network: 'livenet',
+        url: 'http://dummy/',
+        apiPrefix: 'dummyPath',
+        userAgent: 'testAgent',
+        client: Truncated as any,
+      });
+
+      be.getTransactions(wallet as any, 0, (err, txs) => {
+        should.exist(err);
+        err.message.should.match(/error occurred during data stream/);
+        should.not.exist(txs);
+        return done();
+      });
+    });
+
   });
 
   describe('#getAddressUtxos', () => {

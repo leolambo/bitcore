@@ -385,6 +385,10 @@ export class V8 {
           logger.error('[v8.js] Error at JSON.parse:' + e + ' Parsing:' + rawTx + ':');
           return cb(e);
         }
+        // bitcore-node's marker for an upstream failure after the first row: the history is incomplete
+        if (tx?.error && !tx.txid) {
+          return cb(new Error(`Incomplete transaction history: ${tx.error}`));
+        }
         // v8 field name differences
         if (tx.value) tx.amount = tx.satoshis / 1e8;
 

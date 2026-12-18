@@ -54,6 +54,7 @@ export interface IMultiProviderConfig {
   priority: number;
   requestTimeout?: number;
   healthConfig?: Partial<ProviderHealthConfig>;
+  baseUrl?: string; // Overrides the provider's URL for the network (TronGrid only)
 }
 
 export interface IEVMNetworkConfig extends INetworkConfig {
@@ -86,6 +87,7 @@ export interface ISVMNetworkConfig extends INetworkConfig {
 
 export interface ITRXNetworkConfig extends INetworkConfig {
   provider?: IProvider; // TRON full node HTTP API. Required: there is no default endpoint
+  indexedProviderRouting?: IMultiProviderConfig[]; // Indexed history (TronGrid); credentials live under config.externalProviders
 }
 
 export interface ConfigType {
@@ -147,6 +149,9 @@ export interface ConfigType {
     };
     alchemy?: {
       apiKey: string;
+    };
+    trongrid?: {
+      apiKey?: string;
     };
   };
 }
