@@ -9,6 +9,7 @@ import { LtcValidation } from './ltc';
 import { MaticValidation } from './matic';
 import { OpValidation } from './op';
 import { SolValidation } from './sol';
+import { TrxValidation } from './trx';
 import { XrpValidation } from './xrp';
 import type { IValidation } from '../types/validation';
 
@@ -25,6 +26,7 @@ const validation: { [chain: string]: IValidation } = {
   OP: new OpValidation(),
   ARC: new ArcValidation(),
   SOL: new SolValidation(),
+  TRX: new TrxValidation(),
 };
 
 export class ValidationProxy {

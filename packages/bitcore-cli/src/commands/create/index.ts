@@ -6,6 +6,8 @@ import { createSingleSigWallet } from './createSingleSig';
 import { createThresholdSigWallet } from './createThresholdSig';
 import type { CommonArgs } from '../../../types/cli';
 
+const SINGLE_SIG_ONLY_CHAINS = ['sol', 'trx'];
+
 export async function createWallet(args: CommonArgs<{ mnemonic?: string }>) {
   const { wallet, opts } = args;
 
@@ -13,8 +15,9 @@ export async function createWallet(args: CommonArgs<{ mnemonic?: string }>) {
 
   const chain = await getChain();
   const network = await getNetwork();
-  // No solana support for multi-party wallets right now (TSS is ECDSA only)
-  const isMultiParty = chain === 'sol' ? false : await getIsMultiParty();
+  // No multi-party wallets for these chains yet: SOL because TSS is ECDSA only,
+  // TRX because neither multisig nor TSS signing is implemented.
+  const isMultiParty = SINGLE_SIG_ONLY_CHAINS.includes(chain) ? false : await getIsMultiParty();
 
   let mnemonic;
   if (!isMultiParty) {

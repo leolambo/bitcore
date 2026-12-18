@@ -113,6 +113,11 @@ export interface ITxProposal<NumberType = number> {
   decimals?: number;
   refreshOnPublish?: boolean;
   prePublishRaw?: string;
+  // TRX: signed TAPOS reference, block-anchored expiration and creation time (ms)
+  refBlockBytes?: string;
+  refBlockHash?: string;
+  expiration?: number;
+  timestamp?: number;
   
   // Non-persistent fields - populated on fetch
   creatorName: string;
@@ -209,6 +214,11 @@ export class TxProposal<NumberType = number> implements ITxProposal<NumberType> 
   decimals?: number;
   refreshOnPublish?: boolean;
   prePublishRaw?: string;
+  // TRX: signed TAPOS reference, block-anchored expiration and creation time (ms)
+  refBlockBytes?: string;
+  refBlockHash?: string;
+  expiration?: number;
+  timestamp?: number;
   
   // Non-persistent fields - populated on fetch
   creatorName: string;
@@ -338,6 +348,11 @@ export class TxProposal<NumberType = number> implements ITxProposal<NumberType> 
     x.computeUnits = opts.computeUnits;
     x.memo = opts.memo;
     x.fromAta = opts.fromAta;
+    // TRX: signed fields, fixed at creation and never refreshed
+    x.refBlockBytes = opts.refBlockBytes;
+    x.refBlockHash = opts.refBlockHash;
+    x.expiration = opts.expiration;
+    x.timestamp = opts.timestamp;
     x.decimals = opts.decimals;
     x.priorityFee = opts.priorityFee;
 
@@ -439,6 +454,10 @@ export class TxProposal<NumberType = number> implements ITxProposal<NumberType> 
 
     x.refreshOnPublish = obj.refreshOnPublish;
     x.prePublishRaw = obj.prePublishRaw;
+    x.refBlockBytes = obj.refBlockBytes;
+    x.refBlockHash = obj.refBlockHash;
+    x.expiration = obj.expiration;
+    x.timestamp = obj.timestamp;
 
     if (x.status == 'broadcasted') {
       x.raw = obj.raw;
@@ -596,6 +615,11 @@ export class TxProposal<NumberType = number> implements ITxProposal<NumberType> 
 
   hasMutableTxData() {
     return this.isRepublishEnabled() || !!this.deferNonce;
+  }
+
+  /** True once a proposal with a signed expiration (TRX) can no longer be included on chain. */
+  isExpired() {
+    return Number.isSafeInteger(this.expiration) && Date.now() >= this.expiration;
   }
 
   isTemporary() {

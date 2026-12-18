@@ -3,7 +3,8 @@ export const UTXO_CHAINS = ['btc', 'bch', 'doge', 'ltc'];
 export const EVM_CHAINS = ['eth', 'matic', 'arb', 'base', 'op', 'arc'];
 export const SVM_CHAINS = ['sol'];
 export const RIPPLE_CHAINS = ['xrp'];
-export const CHAINS = [...UTXO_CHAINS, ...EVM_CHAINS, ...SVM_CHAINS, ...RIPPLE_CHAINS];
+export const TRON_CHAINS = ['trx'];
+export const CHAINS = [...UTXO_CHAINS, ...EVM_CHAINS, ...SVM_CHAINS, ...RIPPLE_CHAINS, ...TRON_CHAINS];
 
 export const MULTISIG_CHAINS = UTXO_CHAINS;
 

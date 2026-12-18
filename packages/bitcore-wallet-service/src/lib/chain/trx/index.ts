@@ -1,0 +1,423 @@
+import { BitcoreLib, Deriver, Transactions, Validation } from '@bitpay-labs/crypto-wallet-core';
+import { IChain } from '../../../types/chain';
+import { Defaults } from '../../common/defaults';
+import { ClientError } from '../../errors/clienterror';
+import { Errors } from '../../errors/errordefinitions';
+
+const CHAIN = 'TRX';
+// Bytes TRON adds to every non-shielded transaction's size when charging bandwidth.
+const RESULT_BANDWIDTH_ALLOWANCE = 64;
+// A signature field on the wire: 1 key byte + 1 length byte + 65 signature bytes.
+const SIGNATURE_FIELD_BYTES = 67;
+
+const isNonNegativeInteger = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+const sumBig = (xs: Array<number | string | bigint | undefined>) => xs.reduce<bigint>((sum, x) => sum + BigInt(x || 0), 0n);
+/**
+ * x (a number, bigint or digit string) as a number of sun, if a number holds it exactly (|x| <= 2^53 - 1);
+ * throws otherwise rather than round.
+ */
+const exactSun = (x: unknown, what: string): number => {
+  if (Number.isSafeInteger(x)) return x as number;
+  const big = typeof x === 'bigint' ? x : typeof x === 'string' && /^-?\d+$/.test(x) ? BigInt(x) : undefined;
+  if (big !== undefined && big >= BigInt(Number.MIN_SAFE_INTEGER) && big <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(big);
+  throw new Error(`TRX ${what} is not an exact whole number of sun`);
+};
+
+/**
+ * TRON native single-signature transfers (TransferContract only).
+ *
+ * Fees and broadcasting come from the TRX explorer, which must offer getTrxChainParameters and
+ * getTrxResources; without them every send path fails closed with NOT_SUPPORTED. The reference block is
+ * the chain tip from the shared, cached explorer height lookup, which must include the block time. The
+ * fields TRON signs (reference block, expiration, timestamp) are fixed when the proposal is created and
+ * are never refreshed, so a proposal that outlives its expiration fails and stops reserving funds.
+ */
+export class TrxChain implements IChain {
+  private notSupported(what = 'transactions') {
+    return new ClientError('NOT_SUPPORTED', `TRX ${what} are not supported yet`);
+  }
+
+  private explorerMethod(server, wallet, method: string) {
+    const bc = server._getBlockchainExplorer(wallet.chain || wallet.coin, wallet.network);
+    if (!bc || typeof bc[method] !== 'function') {
+      throw new ClientError('NOT_SUPPORTED', `TRX ${method} is unavailable: no TRX provider is configured`);
+    }
+    return bc[method].bind(bc);
+  }
+
+  supportsMultisig() {
+    return false;
+  }
+
+  supportsThresholdsig() {
+    return false;
+  }
+
+  getMissingExplorerError() {
+    return new ClientError('NOT_SUPPORTED', 'TRX balance is unavailable: no TRX explorer is configured');
+  }
+
+  isUTXOChain() {
+    return false;
+  }
+
+  isSingleAddress() {
+    return true;
+  }
+
+  notifyConfirmations() {
+    return false;
+  }
+
+  getSizeSafetyMargin() {
+    return 0;
+  }
+
+  getInputSizeSafetyMargin() {
+    return 0;
+  }
+
+  getDustAmountValue() {
+    return 0;
+  }
+
+  addressFromStorageTransform(network, address): void {
+    if (network != 'livenet') {
+      const x = address.address.indexOf(':' + network);
+      if (x >= 0) {
+        address.address = address.address.substr(0, x);
+      }
+    }
+  }
+
+  addressToStorageTransform(network, address): void {
+    if (network != 'livenet') address.address += ':' + network;
+  }
+
+  validateAddress(wallet, inaddr, opts) {
+    if (!Validation.validateAddress('trx', wallet.network, inaddr)) {
+      throw Errors.INVALID_ADDRESS;
+    }
+    if (opts?.from && !Validation.validateAddress('trx', wallet.network, opts.from)) {
+      throw Errors.INVALID_ADDRESS;
+    }
+  }
+
+  onCoin(_coin) {
+    return null;
+  }
+
+  onTx(_tx) {
+    return null;
+  }
+
+  /** Explorer balance, with the amount and fee of pending proposals locked. */
+  getWalletBalance(server, wallet, _opts, cb) {
+    const bc = server._getBlockchainExplorer(wallet.chain || wallet.coin, wallet.network);
+    if (!bc) {
+      return cb(this.getMissingExplorerError());
+    }
+    bc.getBalance(wallet, (err, bcBalance) => {
+      if (err) return cb(err);
+      server.getPendingTxs({}, (err, txps) => {
+        if (err) return cb(err);
+        let balance: number, confirmed: number, locked: number;
+        try {
+          balance = exactSun(bcBalance?.balance, 'balance');
+          confirmed = exactSun(bcBalance?.confirmed, 'confirmed balance');
+          // An expired proposal can no longer be broadcast. getPendingTxs still returns it (and reconciles
+          // accepted ones against the chain), but it reserves nothing.
+          const live = txps.filter(txp => !txp.isExpired());
+          locked = exactSun(sumBig(live.flatMap(txp => [txp.amount, txp.fee])), 'locked amount');
+        } catch (err) {
+          return cb(err);
+        }
+        const result = {
+          totalAmount: balance,
+          totalConfirmedAmount: confirmed,
+          lockedAmount: locked,
+          lockedConfirmedAmount: locked,
+          availableAmount: balance - locked,
+          availableConfirmedAmount: confirmed - locked,
+          byAddress: []
+        };
+        server.storage.fetchAddressesPage(server.walletId, { limit: 1 }, (err, addresses) => {
+          if (err) return cb(err);
+          if (addresses.length > 0) {
+            const address = { ...addresses[0] };
+            this.addressFromStorageTransform(wallet.network, address);
+            result.byAddress = [{ address: address.address, path: address.path, amount: balance }];
+          }
+          return cb(null, result);
+        });
+      });
+    });
+  }
+
+  /**
+   * Everything spendable minus the fee. The transfer is sized with the largest amount it could carry, so
+   * the fee is not underestimated. Without a recipient the reserve covers both a regular transfer and one
+   * that activates the recipient.
+   */
+  getWalletSendMaxInfo(server, wallet, opts, cb) {
+    if (Number.isFinite(opts?.feePerKb) || Number.isFinite(opts?.fee)) {
+      return cb(new ClientError('TRX fees are set by the network; feePerKb and fee are not accepted'));
+    }
+    const to = opts?.toAddress;
+    try {
+      if (to) this.validateAddress(wallet, to, {});
+    } catch (err) {
+      return cb(err);
+    }
+    server.getBalance({ wallet }, (err, balance) => {
+      if (err) return cb(err);
+      server.getAddresses({ noChange: true, limit: 1 }, async (err, addresses) => {
+        if (err) return cb(err);
+        try {
+          const params = await this.chainParameters(server, wallet.chain, wallet.network);
+          const from = addresses?.[0]?.address;
+          if (!from) {
+            // No receive address yet, so nothing can be sent
+            return cb(null, { utxosBelowFee: 0, amountBelowFee: 0, amount: 0, fee: 0 });
+          }
+          const available = Math.max(0, balance.availableAmount);
+          const sizing = {
+            from,
+            outputs: [{ toAddress: to || from, amount: Math.max(1, available) }],
+            refBlockBytes: '0000',
+            refBlockHash: '0'.repeat(16),
+            timestamp: Date.now(),
+            expiration: Date.now() + Defaults.TRX_TX_EXPIRATION_MS
+          };
+          const bytes = this.bandwidth(sizing);
+          const res = await this.resources(server, wallet, from, to);
+          const fee = to
+            ? this.feeFor(params, res, bytes, res.recipientActivated)
+            : Math.max(this.feeFor(params, res, bytes, true), this.feeFor(params, res, bytes, false));
+          return cb(null, { utxosBelowFee: 0, amountBelowFee: 0, amount: Math.max(0, available - fee), fee });
+        } catch (err) {
+          return cb(err);
+        }
+      });
+    });
+  }
+
+  getReserve(_server, _wallet, cb) {
+    return cb(this.notSupported());
+  }
+
+  /** TRON has no account nonce. */
+  async getTransactionCount(): Promise<undefined> {
+    return undefined;
+  }
+
+  /** Account chain: no change address. */
+  async getChangeAddress(): Promise<undefined> {
+    return undefined;
+  }
+
+  /**
+   * The TAPOS reference and expiration that TRON signs, from the chain tip (shared height lookup).
+   * expiration is anchored to the tip's block time (TRON's own rule); timestamp records creation time only.
+   */
+  async getTxCreateFields(server, wallet, _opts) {
+    // Only trust the tip from an explorer that serves TRX, and fail before any lookup otherwise
+    this.explorerMethod(server, wallet, 'getTrxChainParameters');
+    const tip = await new Promise<any>((resolve, reject) =>
+      server._getBlockchainTip(wallet.chain, wallet.network, (err, t) => (err ? reject(err) : resolve(t))));
+    const invalid = (why = '') => new ClientError('INVALID_REFERENCE_BLOCK', `Invalid TRX reference block from provider${why}`);
+    if (!tip || !Number.isSafeInteger(tip.height) || tip.height <= 0) throw invalid();
+    if (typeof tip.hash !== 'string' || !/^[0-9a-f]{64}$/i.test(tip.hash)) throw invalid();
+    const numberHex = tip.height.toString(16).padStart(16, '0');
+    // A TRON block id starts with the 8-byte block number
+    if (tip.hash.slice(0, 16).toLowerCase() !== numberHex) throw invalid();
+    // Expiration counts from the block's own time; the local clock is no substitute
+    if (!isNonNegativeInteger(tip.time)) throw invalid(': no block time');
+
+    const now = Date.now();
+    const expiration = tip.time + Defaults.TRX_TX_EXPIRATION_MS;
+    if (expiration <= now) {
+      throw new ClientError('STALE_REFERENCE_BLOCK', 'TRX reference block is stale: the transaction would already be expired');
+    }
+    return {
+      refBlockBytes: numberHex.slice(12, 16),
+      refBlockHash: tip.hash.slice(16, 32).toLowerCase(),
+      expiration,
+      timestamp: now
+    };
+  }
+
+  /** Bandwidth TRON charges for this transfer once signed: signed protobuf size + result allowance. */
+  private bandwidth(opts) {
+    const unsigned = this.buildUnsigned(opts);
+    return unsigned.length / 2 + SIGNATURE_FIELD_BYTES + RESULT_BANDWIDTH_ALLOWANCE;
+  }
+
+  private async chainParameters(server, chain: string, network: string) {
+    const get = this.explorerMethod(server, { chain, network }, 'getTrxChainParameters');
+    const p = await new Promise<any>((resolve, reject) => get((err, res) => (err ? reject(err) : resolve(res))));
+    const required = ['transactionFee', 'createAccountFee', 'createNewAccountFeeInSystemContract', 'createNewAccountBandwidthRate'];
+    if (!p || required.some(k => !isNonNegativeInteger(p[k]))) {
+      throw new ClientError('INVALID_CHAIN_PARAMETERS', 'Incomplete TRX chain parameters from provider');
+    }
+    return p;
+  }
+
+  private async resources(server, wallet, from: string, to?: string) {
+    const get = this.explorerMethod(server, wallet, 'getTrxResources');
+    const r = await new Promise<any>((resolve, reject) => get({ from, to }, (err, res) => (err ? reject(err) : resolve(res))));
+    if (!r || (to && typeof r.recipientActivated !== 'boolean')) {
+      throw new ClientError('INVALID_RESOURCES', 'Incomplete TRX resource data from provider');
+    }
+    // Unknown quotas count as unavailable, so the quote never relies on bandwidth it cannot see
+    const quota = (x: unknown) => (isNonNegativeInteger(x) ? x : 0);
+    return {
+      staked: quota(r.stakedNetRemaining),
+      free: quota(r.freeNetRemaining),
+      shared: quota(r.publicNetRemaining),
+      recipientActivated: r.recipientActivated as boolean | undefined
+    };
+  }
+
+  /**
+   * Fee in sun under TRON's payment rules (developers.tron.network, "Paying for resources"): one quota
+   * must cover the whole transaction; free bandwidth needs both the account and the network-wide
+   * quota; a transfer to an unactivated address pays account creation and cannot use free bandwidth.
+   * Computed from a provider snapshot: an estimate of what the network will charge, not a guarantee.
+   */
+  private feeFor(params, res, bytes: number, recipientActivated: boolean): number {
+    // In BigInt, then back only if exact: the parameters are safe integers, their sums and products need not be
+    const big = (x: number) => BigInt(x);
+    if (!recipientActivated) {
+      const coveredByStake = big(res.staked) >= big(bytes) * big(params.createNewAccountBandwidthRate);
+      return exactSun(big(params.createNewAccountFeeInSystemContract) + (coveredByStake ? 0n : big(params.createAccountFee)), 'fee');
+    }
+    if (res.staked >= bytes || (res.free >= bytes && res.shared >= bytes)) return 0;
+    return exactSun(big(bytes) * big(params.transactionFee), 'fee');
+  }
+
+  async getFee(server, wallet, opts) {
+    const to = opts.outputs?.[0]?.toAddress;
+    const params = await this.chainParameters(server, wallet.chain, wallet.network);
+    const res = await this.resources(server, wallet, opts.from, to);
+    const fee = this.feeFor(params, res, this.bandwidth(opts), res.recipientActivated);
+    opts.fee = fee;
+    return { fee };
+  }
+
+  checkDust() {
+    return null;
+  }
+
+  checkScriptOutput() {
+    return null;
+  }
+
+  /** A whole, positive number of sun, given as a number, numeric string or bigint. */
+  checkValidTxAmount(output): boolean {
+    const amount = output?.amount;
+    if (typeof amount === 'number' && !Number.isSafeInteger(amount)) return false;
+    if (!['number', 'string', 'bigint'].includes(typeof amount) || !/^\d+$/.test(String(amount))) return false;
+    const value = BigInt(amount);
+    return value > 0n && value <= BigInt(Number.MAX_SAFE_INTEGER);
+  }
+
+  private buildUnsigned(txp): string {
+    const { outputs } = txp;
+    if (!Array.isArray(outputs) || outputs.length !== 1) {
+      throw new ClientError('TRX transfers need exactly one recipient');
+    }
+    return Transactions.create({
+      chain: CHAIN,
+      from: txp.from,
+      recipients: [{ address: outputs[0].toAddress, amount: outputs[0].amount }],
+      refBlockBytes: txp.refBlockBytes,
+      refBlockHash: txp.refBlockHash,
+      expiration: txp.expiration,
+      timestamp: txp.timestamp
+    });
+  }
+
+  getBitcoreTx(txp, opts = { signed: true }) {
+    let raw = this.buildUnsigned(txp);
+    const tx = {
+      id: undefined as string,
+      from: txp.from,
+      uncheckedSerialize: () => [raw],
+      setSigned: (signed: string) => {
+        raw = signed;
+        tx.id = Transactions.getHash({ chain: CHAIN, tx: signed });
+      },
+      txid: () => tx.id,
+      txids: () => (tx.id ? [tx.id] : []),
+      getFee: () => txp.fee,
+      getChangeOutput: () => null
+    };
+    if (opts.signed) {
+      for (const x of txp.getCurrentSignatures()) {
+        this.addSignaturesToBitcoreTx(tx, txp.inputs, txp.inputPaths, x.signatures, x.xpub);
+      }
+    }
+    return tx;
+  }
+
+  isPrePublishRawBound(): boolean {
+    return false;
+  }
+
+  /** Explorer rates are already sun per kB. The fee for a transfer comes from getFee, not this rate. */
+  convertFeePerKb(p, feePerKb) {
+    return [p, feePerKb];
+  }
+
+  /** Null when the proposal can still be signed and broadcast. */
+  checkTx(_server, txp) {
+    if (Number.isSafeInteger(txp.expiration) && Date.now() >= txp.expiration) {
+      return Errors.TX_EXPIRED;
+    }
+    try {
+      this.buildUnsigned(txp);
+    } catch (err) {
+      return err;
+    }
+    return null;
+  }
+
+  checkTxUTXOs(_server, _txp, _opts, cb) {
+    return cb();
+  }
+
+  selectTxInputs(server, txp, wallet, _opts, cb) {
+    server.getBalance({ wallet }, (err, balance) => {
+      if (err) return cb(err);
+      const needed = txp.getTotalAmountBigInt() + BigInt(txp.fee || 0);
+      if (BigInt(balance.totalAmount) < needed) return cb(Errors.INSUFFICIENT_FUNDS);
+      if (BigInt(balance.availableAmount) < needed) return cb(Errors.LOCKED_FUNDS);
+      return cb(this.checkTx(server, txp));
+    });
+  }
+
+  checkUtxos(opts) {
+    if (Number.isFinite(opts?.feePerKb) || Number.isFinite(opts?.fee)) {
+      return new ClientError('TRX fees are set by the network; feePerKb and fee are not accepted');
+    }
+    return null;
+  }
+
+  /** Applies the owner's single signature. Throws if it is not from the account that owns the transfer. */
+  addSignaturesToBitcoreTx(tx, _inputs, _inputPaths, signatures, xpub) {
+    if (!Array.isArray(signatures) || signatures.length !== 1) {
+      throw new Error('TRX transfers take exactly one signature');
+    }
+    const pubKey = new BitcoreLib.HDPublicKey(xpub).deriveChild('m/0/0').publicKey.toString();
+    if (Deriver.getAddress(CHAIN, null, pubKey) !== tx.from) {
+      throw new Error('Signing key does not own the TRX transfer');
+    }
+    const [unsigned] = tx.uncheckedSerialize();
+    tx.setSigned(Transactions.applySignature({ chain: CHAIN, tx: unsigned, signature: signatures[0] }));
+  }
+
+  refreshTxData(_server, txp, _opts, cb) {
+    return cb(null, txp);
+  }
+}

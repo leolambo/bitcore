@@ -1,0 +1,244 @@
+import { Readable } from 'stream';
+import { TrxRpc } from '@bitpay-labs/crypto-rpc/lib/trx/TrxRpc';
+import { expect } from 'chai';
+import express from 'express';
+import { createServer } from 'http';
+import { ObjectId } from 'mongodb';
+import sinon from 'sinon';
+import supertest from 'supertest';
+import { TRXStateProvider } from '../../../../src/modules/tron/api/csp';
+import { AdapterError, AdapterErrorCode, AllProvidersUnavailableError } from '../../../../src/providers/chain-state/external/adapters/errors';
+import { TronGridAdapter, TrxTransfer } from '../../../../src/providers/chain-state/external/adapters/trongrid';
+import { respondWithError, streamJsonArray } from '../../../../src/routes/apiUtils';
+import { Config } from '../../../../src/services/config';
+
+const WALLET = 'TT2EJzXYc2868EJDQgyDLYjh6QNb6MViHc';
+const WALLET2 = 'TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH';
+const OTHER = 'TKcEU8ekq2ZoFzLSGFYCUY6aocJBX9X31b';
+const txid = (n: number) => n.toString(16).padStart(64, '0');
+const at = (height: number) => new Date(1_700_000_000_000 + height * 3000);
+const transfer = (n: number, from: string, to: string, extra: Partial<TrxTransfer> = {}): TrxTransfer => ({
+  chain: 'TRX', network: 'regtest', txid: txid(n), blockHeight: 100 - n, blockTime: at(100 - n), from, to, value: 1_000_000 * n, fee: 0, ...extra
+});
+// A source that yields `items` when read, then fails with `error` if given (as a provider page would)
+const source = (items: TrxTransfer[], error?: Error) => {
+  const queue = [...items];
+  return new Readable({
+    objectMode: true,
+    read() {
+      if (queue.length) return void this.push(queue.shift());
+      if (error) return void setImmediate(() => this.emit('error', error));
+      this.push(null);
+    }
+  });
+};
+const collect = (stream: Readable) => new Promise<any[]>((resolve, reject) => {
+  const out: any[] = [];
+  stream.on('data', d => out.push(typeof d === 'string' ? JSON.parse(d) : d)).on('error', reject).on('end', () => resolve(out));
+});
+
+describe('TRX history', function() {
+  const sandbox = sinon.createSandbox();
+  let csp: TRXStateProvider;
+  let streams: { [address: string]: Readable };
+  let streamTransfers: sinon.SinonStub;
+  const wallet = { _id: new ObjectId(), chain: 'TRX', network: 'regtest' } as any;
+
+  function withRouting(routing: any[] | undefined) {
+    const real = Config.get();
+    const chains = { ...real.chains, TRX: { regtest: { chainSource: 'external', provider: { protocol: 'http', host: '127.0.0.1', port: 1 }, indexedProviderRouting: routing } } };
+    sandbox.stub(Config, 'get').returns({ ...real, chains } as any);
+  }
+
+  beforeEach(function() {
+    withRouting([{ name: 'TronGrid', priority: 1, baseUrl: 'http://127.0.0.1:1' }]);
+    csp = new TRXStateProvider();
+    streams = {};
+    streamTransfers = sandbox.stub(TronGridAdapter.prototype, 'streamTransfers').callsFake(({ address }) => streams[address] as any);
+  });
+  afterEach(() => sandbox.restore());
+
+  describe('wallet history', function() {
+    beforeEach(function() {
+      sandbox.stub(csp, 'getWalletAddresses').resolves([{ address: WALLET }, { address: WALLET2 }] as any);
+    });
+
+    it('writes one JSON line per transfer, from the wallet\'s side', async function() {
+      streams[WALLET] = source([
+        transfer(1, OTHER, WALLET),
+        transfer(2, WALLET, OTHER, { fee: 1_100_000 }),
+        transfer(3, WALLET, WALLET2),
+        transfer(4, WALLET, OTHER, { error: 'OUT_OF_ENERGY', fee: 5 })
+      ]);
+      streams[WALLET2] = source([transfer(3, WALLET, WALLET2)]);
+      const stream = await csp.streamWalletTransactions({ chain: 'TRX', network: 'regtest', wallet, args: {} } as any);
+      expect((stream as any).jsonl).to.equal(true);
+      const lines = await collect(stream);
+      const base = (n: number) => ({ txid: txid(n), chain: 'TRX', network: 'regtest', height: 100 - n, blockTime: at(100 - n).toISOString() });
+      expect(lines).to.deep.include.members([
+        { ...base(1), category: 'receive', satoshis: 1_000_000, fee: 0, from: OTHER, address: WALLET },
+        { ...base(2), category: 'send', satoshis: -2_000_000, fee: 1_100_000, from: WALLET, address: OTHER },
+        { ...base(3), category: 'move', satoshis: 3_000_000, fee: 0, from: WALLET, address: WALLET2 },
+        { ...base(4), category: 'send', satoshis: -4_000_000, fee: 5, from: WALLET, address: OTHER, error: 'OUT_OF_ENERGY' }
+      ]);
+      // the move came from both addresses but is listed once
+      expect(lines).to.have.length(4);
+    });
+
+    it('asks for each wallet address from startBlock to endBlock', async function() {
+      streams[WALLET] = source([]);
+      streams[WALLET2] = source([]);
+      await collect(await csp.streamWalletTransactions({ chain: 'TRX', network: 'regtest', wallet, args: { startBlock: '50', endBlock: '90', includeMempool: 'true' } } as any));
+      expect(streamTransfers.args.map(a => a[0])).to.deep.equal([WALLET, WALLET2].map(address => ({
+        chain: 'TRX', network: 'regtest', address, args: { startBlock: '50', endBlock: '90' }
+      })));
+    });
+
+    it('fails when an address\'s history fails, even after other rows', async function() {
+      streams[WALLET] = source([transfer(1, OTHER, WALLET)]);
+      streams[WALLET2] = source([], new AdapterError('TronGrid', AdapterErrorCode.RATE_LIMIT, 'rate limited'));
+      const stream = await csp.streamWalletTransactions({ chain: 'TRX', network: 'regtest', wallet, args: {} } as any);
+      try {
+        await collect(stream);
+        expect.fail('expected the stream to fail');
+      } catch (err: any) {
+        expect(err.code).to.equal(AdapterErrorCode.RATE_LIMIT);
+      }
+    });
+
+    it('refuses a wallet without addresses', async function() {
+      (csp.getWalletAddresses as sinon.SinonStub).resolves([]);
+      await expectReject(csp.streamWalletTransactions({ chain: 'TRX', network: 'regtest', wallet, args: {} } as any), err =>
+        expect(err).to.include({ code: AdapterErrorCode.INVALID_REQUEST }));
+    });
+  });
+
+  // TRX history is native only. A token filter must fail as a bad request, before any provider call, rather than
+  // come back with native rows that a caller would take for that token's history.
+  describe('token filters', function() {
+    const TOKEN = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+    for (const tokenAddress of [TOKEN, '', 'not-an-address']) {
+      it(`refuses wallet history with tokenAddress=${JSON.stringify(tokenAddress)}`, async function() {
+        const addresses = sandbox.stub(csp, 'getWalletAddresses').resolves([{ address: WALLET }] as any);
+        await expectReject(csp.streamWalletTransactions({ chain: 'TRX', network: 'regtest', wallet, args: { tokenAddress } } as any), err => {
+          expect(err).to.be.instanceOf(AdapterError);
+          expect(err.code).to.equal(AdapterErrorCode.INVALID_REQUEST);
+          expect(err.message).to.match(/token history is not supported/);
+        });
+        expect(addresses.called).to.equal(false);
+        expect(streamTransfers.called).to.equal(false);
+      });
+
+      it(`refuses address history with tokenAddress=${JSON.stringify(tokenAddress)}`, async function() {
+        const getRpc = sandbox.stub(csp, 'getRpc');
+        await expectReject(csp.streamAddressTransactions({ chain: 'TRX', network: 'regtest', address: WALLET, args: { tokenAddress } }), err =>
+          expect(err).to.include({ code: AdapterErrorCode.INVALID_REQUEST }));
+        expect(getRpc.called).to.equal(false);
+        expect(streamTransfers.called).to.equal(false);
+      });
+    }
+
+    it('answers 400 through the shared error mapping', async function() {
+      sandbox.stub(csp, 'getWalletAddresses').resolves([{ address: WALLET }] as any);
+      const app = express();
+      app.get('/history', async (req, res) => {
+        try {
+          await streamJsonArray(await csp.streamWalletTransactions({ chain: 'TRX', network: 'regtest', wallet, args: req.query } as any), req, res);
+        } catch (err) {
+          respondWithError(res, err);
+        }
+      });
+      const res = await supertest(createServer(app)).get(`/history?tokenAddress=${TOKEN}`).expect(400);
+      expect(res.body.message).to.match(/token history is not supported/);
+      expect(streamTransfers.called).to.equal(false);
+    });
+  });
+
+  describe('indexed provider', function() {
+    it('fails as unavailable without one, rather than serving an empty history', async function() {
+      sandbox.restore();
+      withRouting(undefined);
+      const fresh = new TRXStateProvider();
+      sandbox.stub(fresh, 'getWalletAddresses').resolves([{ address: WALLET }] as any);
+      await expectReject(fresh.streamWalletTransactions({ chain: 'TRX', network: 'regtest', wallet, args: {} } as any), err =>
+        expect(err).to.be.instanceOf(AllProvidersUnavailableError));
+      await expectReject(fresh.streamAddressTransactions({ chain: 'TRX', network: 'regtest', address: WALLET, args: {} }), err =>
+        expect(err).to.be.instanceOf(AllProvidersUnavailableError));
+    });
+
+    it('refuses a provider it has no adapter for', async function() {
+      sandbox.restore();
+      withRouting([{ name: 'Alchemy', priority: 1 }]);
+      await expectReject(new TRXStateProvider().streamAddressTransactions({ chain: 'TRX', network: 'regtest', address: WALLET, args: {} }), err =>
+        expect(err.message).to.match(/No TRX indexed provider adapter for Alchemy/));
+    });
+  });
+
+  describe('address history', function() {
+    it('lists transfers with confirmations from the node tip, 10 by default', async function() {
+      sandbox.stub(csp, 'getRpc').returns({ getTip: sinon.stub().resolves({ height: 100, hash: '', time: 0 }) } as unknown as TrxRpc);
+      streams[WALLET] = source([transfer(1, OTHER, WALLET, { error: 'REVERT' })]);
+      const rows = await collect(await csp.streamAddressTransactions({ chain: 'TRX', network: 'regtest', address: WALLET, args: { limit: '10' } }));
+      expect(rows).to.deep.equal([{
+        chain: 'TRX', network: 'regtest', txid: txid(1), blockHeight: 99, blockTime: at(99), blockTimeNormalized: at(99),
+        from: OTHER, to: WALLET, value: 1_000_000, fee: 0, error: 'REVERT', confirmations: 2
+      }]);
+      expect(streamTransfers.firstCall.args[0].args).to.deep.equal({ limit: 10, startBlock: undefined, endBlock: undefined });
+    });
+  });
+
+  // What bitcore-node actually writes for GET /wallet/:pubKey/transactions, through the shared serializer
+  describe('response framing', function() {
+    const app = express();
+    let current: () => Promise<Readable>;
+    app.get('/history', async (req, res) => {
+      try {
+        await streamJsonArray(await current(), req, res);
+      } catch (err: any) {
+        res.status(500).send(err.message);
+      }
+    });
+    const request = supertest(createServer(app));
+
+    beforeEach(function() {
+      sandbox.stub(csp, 'getWalletAddresses').resolves([{ address: WALLET }] as any);
+      current = () => csp.streamWalletTransactions({ chain: 'TRX', network: 'regtest', wallet, args: {} } as any);
+    });
+
+    it('is newline-delimited JSON', async function() {
+      streams[WALLET] = source([transfer(1, OTHER, WALLET), transfer(2, WALLET, OTHER)]);
+      const res = await request.get('/history').buffer(true).parse((r, cb) => {
+        let body = '';
+        r.on('data', c => (body += c)).on('end', () => cb(null, body));
+      }).expect(200);
+      expect(res.headers['content-type']).to.match(/ndjson/);
+      expect((res.body as string).trim().split('\n').map(l => JSON.parse(l).txid)).to.deep.equal([txid(1), txid(2)]);
+    });
+
+    it('is an error status when the provider fails before any row', async function() {
+      streams[WALLET] = source([], new AdapterError('TronGrid', AdapterErrorCode.TIMEOUT, 'timed out'));
+      await request.get('/history').expect(500);
+    });
+
+    it('ends with the error marker when the provider fails after rows', async function() {
+      streams[WALLET] = source([transfer(1, OTHER, WALLET)], new AdapterError('TronGrid', AdapterErrorCode.UPSTREAM, 'HTTP 502'));
+      const res = await request.get('/history').buffer(true).parse((r, cb) => {
+        let body = '';
+        r.on('data', c => (body += c)).on('end', () => cb(null, body));
+      }).expect(200);
+      const lines = (res.body as string).trim().split('\n');
+      expect(JSON.parse(lines[0]).txid).to.equal(txid(1));
+      expect(JSON.parse(lines[lines.length - 1])).to.deep.equal({ error: 'An error occurred during data stream' });
+    });
+  });
+});
+
+async function expectReject(promise: Promise<unknown>, check: (err: any) => void) {
+  try {
+    await promise;
+  } catch (err) {
+    check(err);
+    return;
+  }
+  expect.fail('expected a rejection');
+}
