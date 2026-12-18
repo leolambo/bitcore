@@ -86,6 +86,33 @@ describe('TRX', function () {
       expect(Validation.validateAddress('TRX', 'mainnet', '')).to.equal(false);
     });
 
+    it('should reject the hex forms TronWeb also accepts, so only Base58 addresses pass', () => {
+      const hex = TronWebSDK.address.toHex(expectedAddress);
+      expect(TronWebSDK.isAddress(hex)).to.equal(true);
+      for (const form of [hex, hex.toUpperCase(), '0x' + hex.slice(2), hex.slice(2)]) {
+        expect(Validation.validateAddress('TRX', 'mainnet', form)).to.equal(false);
+      }
+    });
+
+    it('should reject malformed strings and non-strings', () => {
+      for (const bad of [
+        expectedAddress.slice(1),
+        expectedAddress + '1',
+        ` ${expectedAddress}`,
+        expectedAddress.slice(0, -1) + '0', // not in the Base58 alphabet
+        expectedAddress.replace(/^T/, 't'),
+        undefined, null, 41, [expectedAddress], { address: expectedAddress }
+      ] as any[]) {
+        expect(Validation.validateAddress('TRX', 'mainnet', bad)).to.equal(false);
+      }
+    });
+
+    it('should not depend on the network', () => {
+      for (const network of ['mainnet', 'testnet', 'regtest', 'nile']) {
+        expect(Validation.validateAddress('TRX', network, expectedAddress)).to.equal(true);
+      }
+    });
+
     it('should validate a tron URI', () => {
       expect(Validation.validateUri('TRX', `tron:${expectedAddress}`)).to.equal(true);
       expect(Validation.validateUri('TRX', `tron:${expectedAddress}?amount=1.5`)).to.equal(true);

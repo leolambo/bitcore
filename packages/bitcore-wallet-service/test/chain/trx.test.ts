@@ -116,4 +116,69 @@ describe('Chain TRX', function() {
       done();
     });
   });
+  describe('TRC-20 balance', function() {
+    // A public mainnet contract address used only as a string; nothing is fetched
+    const TOKEN = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf';
+    const pending = (fields: object) => ({ isExpired: () => false, ...fields });
+    const serverWith = (bcBalance: any, txps: any[], seen: { wallet?: any; pendingOpts?: any }) => ({
+      walletId: '1',
+      _getBlockchainExplorer: () => ({
+        getBalance: (wallet, cb) => {
+          seen.wallet = { ...wallet };
+          cb(null, bcBalance);
+        }
+      }),
+      getPendingTxs: (opts, cb) => {
+        seen.pendingOpts = opts;
+        cb(null, txps);
+      },
+      storage: { fetchAddressesPage: (_walletId, _opts, cb) => cb(null, [{ address: TRX_ADDRESS_0_0 }]) }
+    });
+
+    it('asks the explorer for the token balance, and locks only that token\'s pending amounts, not TRX fees', function(done) {
+      const seen: any = {};
+      const txps = [
+        pending({ tokenAddress: TOKEN, amount: 1500000, fee: 900000 }),
+        pending({ amount: 2000000, fee: 100000 })
+      ];
+      const server = serverWith({ balance: 9000000, confirmed: 9000000, unconfirmed: 0 }, txps, seen);
+      ChainService.getWalletBalance(server as any, { chain: 'trx', network: 'livenet' } as any, { tokenAddress: TOKEN }, (err, balance) => {
+        should.not.exist(err);
+        seen.wallet.tokenAddress.should.equal(TOKEN);
+        seen.pendingOpts.should.deep.equal({ tokenAddress: TOKEN });
+        balance.should.deep.equal({
+          totalAmount: 9000000,
+          totalConfirmedAmount: 9000000,
+          lockedAmount: 1500000,
+          lockedConfirmedAmount: 1500000,
+          availableAmount: 7500000,
+          availableConfirmedAmount: 7500000,
+          byAddress: [{ address: TRX_ADDRESS_0_0, path: undefined, amount: 9000000 }]
+        });
+        done();
+      });
+    });
+
+    it('refuses a token balance a number cannot hold exactly, in the token\'s own units', function(done) {
+      const server = serverWith({ balance: 2 ** 53, confirmed: 2 ** 53, unconfirmed: 0 }, [], {});
+      ChainService.getWalletBalance(server as any, { chain: 'trx', network: 'livenet' } as any, { tokenAddress: TOKEN }, err => {
+        should.exist(err);
+        err.message.should.match(/not an exact whole number/);
+        err.message.should.not.match(/sun/);
+        done();
+      });
+    });
+
+    it('leaves the native balance as it was: every pending amount and fee locked', function(done) {
+      const seen: any = {};
+      const server = serverWith({ balance: 9000000, confirmed: 9000000, unconfirmed: 0 }, [pending({ amount: 2000000, fee: 100000 })], seen);
+      ChainService.getWalletBalance(server as any, { chain: 'trx', network: 'livenet' } as any, {}, (err, balance) => {
+        should.not.exist(err);
+        should.not.exist(seen.wallet.tokenAddress);
+        seen.pendingOpts.should.deep.equal({});
+        balance.lockedAmount.should.equal(2100000);
+        done();
+      });
+    });
+  });
 });
