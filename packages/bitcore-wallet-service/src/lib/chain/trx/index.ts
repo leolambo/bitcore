@@ -12,6 +12,16 @@ const SIGNATURE_FIELD_BYTES = 67;
 
 const isNonNegativeInteger = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const sumBig = (xs: Array<number | string | bigint | undefined>) => xs.reduce<bigint>((sum, x) => sum + BigInt(x || 0), 0n);
+/**
+ * x (a number, bigint or digit string) as a number of sun, if a number holds it exactly (|x| <= 2^53 - 1);
+ * throws otherwise rather than round.
+ */
+const exactSun = (x: unknown, what: string): number => {
+  if (Number.isSafeInteger(x)) return x as number;
+  const big = typeof x === 'bigint' ? x : typeof x === 'string' && /^-?\d+$/.test(x) ? BigInt(x) : undefined;
+  if (big !== undefined && big >= BigInt(Number.MIN_SAFE_INTEGER) && big <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(big);
+  throw new Error(`TRX ${what} is not an exact whole number of sun`);
+};
 
 /**
  * TRON native single-signature transfers (TransferContract only).
@@ -111,11 +121,17 @@ export class TrxChain implements IChain {
       if (err) return cb(err);
       server.getPendingTxs({}, (err, txps) => {
         if (err) return cb(err);
-        const { balance, confirmed } = bcBalance;
-        // An expired proposal can no longer be broadcast. getPendingTxs still returns it (and reconciles
-        // accepted ones against the chain), but it reserves nothing.
-        const live = txps.filter(txp => !txp.isExpired());
-        const locked = Number(sumBig(live.flatMap(txp => [txp.amount, txp.fee])));
+        let balance: number, confirmed: number, locked: number;
+        try {
+          balance = exactSun(bcBalance?.balance, 'balance');
+          confirmed = exactSun(bcBalance?.confirmed, 'confirmed balance');
+          // An expired proposal can no longer be broadcast. getPendingTxs still returns it (and reconciles
+          // accepted ones against the chain), but it reserves nothing.
+          const live = txps.filter(txp => !txp.isExpired());
+          locked = exactSun(sumBig(live.flatMap(txp => [txp.amount, txp.fee])), 'locked amount');
+        } catch (err) {
+          return cb(err);
+        }
         const result = {
           totalAmount: balance,
           totalConfirmedAmount: confirmed,
@@ -270,12 +286,14 @@ export class TrxChain implements IChain {
    * Computed from a provider snapshot: an estimate of what the network will charge, not a guarantee.
    */
   private feeFor(params, res, bytes: number, recipientActivated: boolean): number {
+    // In BigInt, then back only if exact: the parameters are safe integers, their sums and products need not be
+    const big = (x: number) => BigInt(x);
     if (!recipientActivated) {
-      const coveredByStake = res.staked >= bytes * params.createNewAccountBandwidthRate;
-      return params.createNewAccountFeeInSystemContract + (coveredByStake ? 0 : params.createAccountFee);
+      const coveredByStake = big(res.staked) >= big(bytes) * big(params.createNewAccountBandwidthRate);
+      return exactSun(big(params.createNewAccountFeeInSystemContract) + (coveredByStake ? 0n : big(params.createAccountFee)), 'fee');
     }
     if (res.staked >= bytes || (res.free >= bytes && res.shared >= bytes)) return 0;
-    return bytes * params.transactionFee;
+    return exactSun(big(bytes) * big(params.transactionFee), 'fee');
   }
 
   async getFee(server, wallet, opts) {
