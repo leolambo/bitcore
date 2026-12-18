@@ -42,6 +42,21 @@ export interface TrxTransaction {
   result: string | null;
 }
 
+/** A TRC-20 transaction's receipt: its block, fee, result and every Transfer event the token emitted in it. */
+export interface TrxTokenTransfers {
+  txid: string;
+  blockHeight: number;
+  blockTime: number;
+  fee: number;
+  /** The receipt's result, e.g. SUCCESS or REVERT */
+  result: string | null;
+  /** In log order; value is the exact amount in the token's smallest unit, as a decimal string */
+  transfers: Array<{ from: string; to: string; value: string }>;
+}
+
+// keccak256('Transfer(address,address,uint256)')
+const TRANSFER_TOPIC = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+
 const CHAIN_PARAMETERS: { [key in keyof TrxChainParameters]: string } = {
   transactionFee: 'getTransactionFee',
   createAccountFee: 'getCreateAccountFee',
@@ -79,6 +94,11 @@ function requestError(path: string, err: any): TrxRpcError {
   }
   return new TrxRpcError(`TRX node ${path} failed: request failed${code ? ` (${code})` : ''}`, code ? { code } : {});
 }
+
+const isAddressWord = (x: unknown): x is string => typeof x === 'string' && /^0{24}[0-9a-f]{40}$/i.test(x);
+const wordToAddress = (word: string) => TronWeb.address.fromHex('41' + word.slice(24).toLowerCase());
+// Longest token name or symbol accepted, in bytes
+const MAX_TEXT_BYTES = 1024;
 
 const isWhole = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const isHex32 = (x: unknown): x is string => typeof x === 'string' && /^[0-9a-f]{64}$/i.test(x);
@@ -136,6 +156,131 @@ export class TrxRpc {
     if (!Validation.validateAddress('TRX', 'mainnet', address)) {
       throw new Error(`Invalid TRX address: ${address}`);
     }
+  }
+
+  /**
+   * The contract as its 20-byte hex, after checking it is a Base58 TRON address. This client has no network:
+   * TRON addresses are the same on every network, and the validator does not use it.
+   */
+  private tokenHex(tokenAddress: string): string {
+    if (!Validation.validateAddress('TRX', 'mainnet', tokenAddress)) {
+      throw new Error('Invalid TRX token address');
+    }
+    return TronWeb.address.toHex(tokenAddress).slice(2).toLowerCase();
+  }
+
+  /**
+   * One ABI value from a contract's output, decoded by TronWeb. TronWeb alone is lenient (it truncates a uint8,
+   * ignores extra or nonzero bytes, and returns some decoding errors as the value), so only output that is
+   * exactly the canonical encoding of what it decoded is accepted.
+   */
+  private decodeOne(type: 'uint256' | 'uint8', hex: string, what: string): bigint;
+  private decodeOne(type: 'string', hex: string, what: string): string;
+  private decodeOne(type: 'uint256' | 'uint8' | 'string', hex: string, what: string): bigint | string {
+    const abi = this.tronWeb.utils.abi;
+    let value: unknown;
+    try {
+      [value] = abi.decodeParams([], [type], '0x' + hex, false);
+      if (abi.encodeParams([type], [value]).slice(2).toLowerCase() !== hex) value = undefined;
+    } catch {
+      value = undefined;
+    }
+    const ok = type === 'string'
+      ? typeof value === 'string' && Buffer.byteLength(value, 'utf8') <= MAX_TEXT_BYTES
+      : typeof value === 'bigint';
+    if (!ok) throw new Error(`TRX node returned an unexpected ${what} result`);
+    return value as bigint | string;
+  }
+
+  /** A read-only contract call; nothing is signed or broadcast. Returns the raw output as hex. */
+  private async constantCall(tokenAddress: string, selector: string, parameter = '', owner?: string): Promise<string> {
+    this.tokenHex(tokenAddress);
+    const res = await this.call('triggerconstantcontract', {
+      owner_address: owner || tokenAddress,
+      contract_address: tokenAddress,
+      function_selector: selector,
+      parameter,
+      visible: true
+    });
+    if (res.result?.result !== true) {
+      // Only java-tron's code: its message is free text
+      const code = typeof res.result?.code === 'string' && /^[A-Z_]{1,64}$/.test(res.result.code) ? res.result.code : 'UNKNOWN';
+      throw new TrxRpcError(`TRX node triggerconstantcontract failed: ${code}`, { code });
+    }
+    if (res.transaction?.ret?.[0]?.ret === 'FAILED') {
+      throw new Error(`TRX token call ${selector} reverted`);
+    }
+    const out = res.constant_result;
+    // The output's bytes are checked where it is decoded (decodeOne)
+    if (!Array.isArray(out) || out.length !== 1 || typeof out[0] !== 'string') {
+      throw new Error(`TRX node returned an unexpected ${selector.split('(')[0]} result`);
+    }
+    return out[0].toLowerCase();
+  }
+
+  /** The address's token balance in the token's smallest unit, exact. Read-only: balanceOf. */
+  async getTokenBalance({ address, tokenAddress }: { address: string; tokenAddress: string }): Promise<bigint> {
+    this.tokenHex(tokenAddress);
+    this.checkAddress(address);
+    const owner = this.tronWeb.utils.abi.encodeParams(['address'], [address]).slice(2);
+    const out = await this.constantCall(tokenAddress, 'balanceOf(address)', owner, address);
+    return this.decodeOne('uint256', out, 'balanceOf');
+  }
+
+  /** The token's name, symbol and decimals, read from the contract. */
+  async getTokenInfo({ tokenAddress }: { tokenAddress: string }): Promise<{ name: string; symbol: string; decimals: number }> {
+    this.tokenHex(tokenAddress);
+    const [name, symbol, decimals] = await Promise.all([
+      this.constantCall(tokenAddress, 'name()'),
+      this.constantCall(tokenAddress, 'symbol()'),
+      this.constantCall(tokenAddress, 'decimals()')
+    ]);
+    return {
+      name: this.decodeOne('string', name, 'name'),
+      symbol: this.decodeOne('string', symbol, 'symbol'),
+      decimals: Number(this.decodeOne('uint8', decimals, 'decimals'))
+    };
+  }
+
+  /**
+   * The token's Transfer events in a transaction, from its receipt. null until the transaction is in a block.
+   * Every event is returned, including identical ones: one transaction can move the same amount twice.
+   */
+  async getTokenTransfers({ txid, tokenAddress }: { txid: string; tokenAddress: string }): Promise<TrxTokenTransfers | null> {
+    const contract = this.tokenHex(tokenAddress);
+    if (!isHex32(txid)) {
+      throw new Error('Invalid TRX txid');
+    }
+    const info = await this.call('gettransactioninfobyid', { value: txid });
+    if (Object.keys(info).length === 0 || info.blockNumber === undefined) return null;
+    if (typeof info.id !== 'string' || info.id.toLowerCase() !== txid.toLowerCase()) {
+      throw new Error('TRX node answered for a different transaction');
+    }
+    const fee = info.fee ?? 0;
+    if (!isWhole(info.blockNumber) || !isWhole(info.blockTimeStamp) || !isWhole(fee) || (info.log !== undefined && !Array.isArray(info.log))) {
+      throw new Error('TRX node returned an unexpected gettransactioninfobyid response');
+    }
+    const transfers: TrxTokenTransfers['transfers'] = [];
+    for (const log of info.log || []) {
+      const topics = log?.topics;
+      // The token's TRC-20 Transfer: 3 topics. TRC-721 Transfer has the same signature with 4.
+      if (typeof log?.address !== 'string' || log.address.toLowerCase() !== contract) continue;
+      if (!Array.isArray(topics) || topics.length !== 3 || String(topics[0]).toLowerCase() !== TRANSFER_TOPIC) continue;
+      const [, from, to] = topics;
+      if (!isHex32(log.data) || !isAddressWord(from) || !isAddressWord(to)) {
+        throw new Error('TRX node returned a malformed Transfer event');
+      }
+      transfers.push({ from: wordToAddress(from), to: wordToAddress(to), value: BigInt('0x' + log.data).toString() });
+    }
+    const result = info.receipt?.result;
+    return {
+      txid: info.id.toLowerCase(),
+      blockHeight: info.blockNumber,
+      blockTime: info.blockTimeStamp,
+      fee,
+      result: typeof result === 'string' ? result : null,
+      transfers
+    };
   }
 
   /** Latest block. hash is the TRON block id. */

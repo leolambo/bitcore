@@ -3,7 +3,7 @@ import { Response, Router } from 'express';
 import logger from '../../../logger';
 import { TRXStateProvider } from './csp';
 
-/** TRX-only endpoints, used by wallets to quote fees. */
+/** TRX-only endpoints: what wallets need to quote fees, and TRC-20 token info. */
 export class TRXRouter {
   private router = Router();
 
@@ -22,6 +22,15 @@ export class TRXRouter {
         return res.status(400).send('Invalid address');
       }
       return this.respond(res, () => this.csp.getResources({ network, address, to }));
+    });
+
+    this.router.get(`/api/${this.chain}/:network/token/:tokenAddress`, async (req, res) => {
+      const network = req.params.network.toLowerCase();
+      const { tokenAddress } = req.params;
+      if (!Validation.validateAddress(this.chain, network, tokenAddress)) {
+        return res.status(400).send('Invalid token address');
+      }
+      return this.respond(res, () => this.csp.getTokenInfo({ network, tokenAddress }));
     });
   }
 

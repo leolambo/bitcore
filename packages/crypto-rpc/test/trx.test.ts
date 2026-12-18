@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import http from 'http';
 import util from 'util';
 import { AddressInfo } from 'net';
-import { Deriver, Transactions } from '@bitpay-labs/crypto-wallet-core';
+import { Deriver, Transactions, TronWeb } from '@bitpay-labs/crypto-wallet-core';
 import { expect } from 'chai';
 import { CryptoRpc } from '../index';
 import { TrxRpc } from '../lib/trx/TrxRpc';
@@ -277,6 +277,179 @@ describe('TRX RPC', function() {
     it('rejects a malformed txid without asking the node', async function() {
       await expectReject(rpc().getTransaction({ txid: 'xyz' }), /txid/);
       expect(requests).to.deep.equal([]);
+    });
+  });
+
+  describe('TRC-20 reads', function() {
+    const TOKEN = randomAddress();
+    const tokenHex = () => TronWeb.address.toHex(TOKEN).slice(2).toLowerCase();
+    const word = (hexOrBig: string | bigint) => (typeof hexOrBig === 'bigint' ? hexOrBig.toString(16) : hexOrBig).padStart(64, '0');
+    const addrWord = (base58: string) => word(TronWeb.address.toHex(base58).slice(2).toLowerCase());
+    const abiString = (s: string) => {
+      const bytes = Buffer.from(s, 'utf8').toString('hex');
+      return word(32n) + word(BigInt(bytes.length / 2)) + bytes.padEnd(Math.ceil(bytes.length / 64) * 64, '0');
+    };
+    const constant = (hex: string) => [200, { result: { result: true }, energy_used: 300, constant_result: [hex], transaction: { ret: [{}] } }] as [number, any];
+    const TRANSFER_TOPIC = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+    const transferLog = (from: string, to: string, value: bigint, contractHex = tokenHex()) =>
+      ({ address: contractHex, topics: [TRANSFER_TOPIC, addrWord(from), addrWord(to)], data: word(value) });
+
+    describe('getTokenBalance', function() {
+      it('calls balanceOf read-only and returns the exact amount', async function() {
+        const big = 2n ** 70n + 1n;
+        routes['/wallet/triggerconstantcontract'] = constant(word(big));
+        expect(await rpc().getTokenBalance({ address: FROM, tokenAddress: TOKEN })).to.equal(big);
+        expect(requests[0].body).to.deep.equal({
+          owner_address: FROM,
+          contract_address: TOKEN,
+          function_selector: 'balanceOf(address)',
+          parameter: addrWord(FROM),
+          visible: true
+        });
+      });
+
+      it('rejects a call the node could not run, without its message', async function() {
+        routes['/wallet/triggerconstantcontract'] = [200, { result: { code: 'CONTRACT_VALIDATE_ERROR', message: '736563726574' } }];
+        await expectReject(rpc().getTokenBalance({ address: FROM, tokenAddress: TOKEN }), /^TRX node triggerconstantcontract failed: CONTRACT_VALIDATE_ERROR$/);
+      });
+
+      it('rejects a reverted call', async function() {
+        routes['/wallet/triggerconstantcontract'] = [200, { result: { result: true }, constant_result: [word(5n)], transaction: { ret: [{ ret: 'FAILED' }] } }];
+        await expectReject(rpc().getTokenBalance({ address: FROM, tokenAddress: TOKEN }), /reverted/);
+      });
+
+      it('rejects an answer that is not one uint256 (e.g. no contract at the address)', async function() {
+        for (const out of [[''], [word(1n) + word(2n)], ['zz'.repeat(32)], []]) {
+          routes['/wallet/triggerconstantcontract'] = [200, { result: { result: true }, constant_result: out, transaction: { ret: [{}] } }];
+          await expectReject(rpc().getTokenBalance({ address: FROM, tokenAddress: TOKEN }), /unexpected balanceOf result/);
+        }
+      });
+
+      it('refuses a token address that is not a Base58 TRON address, without asking the node', async function() {
+        const wrongChecksum = TOKEN.slice(0, -1) + (TOKEN.endsWith('a') ? 'b' : 'a');
+        for (const tokenAddress of ['41' + 'ab'.repeat(20), TronWeb.address.toHex(TOKEN), '0x' + 'ab'.repeat(20), 'T123', wrongChecksum, 123, null, [TOKEN]] as any[]) {
+          await expectReject(rpc().getTokenBalance({ address: FROM, tokenAddress }), /Invalid TRX token address/);
+        }
+        expect(requests).to.deep.equal([]);
+      });
+    });
+
+    describe('getTokenInfo', function() {
+      // Answers each metadata call with the given raw output
+      const metadata = (outs: { name?: string; symbol?: string; decimals?: string }) => {
+        const out = { 'name()': abiString('Tether USD'), 'symbol()': abiString('USDT'), 'decimals()': word(6n) };
+        if (outs.name !== undefined) out['name()'] = outs.name;
+        if (outs.symbol !== undefined) out['symbol()'] = outs.symbol;
+        if (outs.decimals !== undefined) out['decimals()'] = outs.decimals;
+        server.removeAllListeners('request');
+        server.on('request', (req, res) => {
+          const chunks: Buffer[] = [];
+          req.on('data', c => chunks.push(c));
+          req.on('end', () => {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            requests.push({ method: req.method!, path: req.url!, body, headers: req.headers });
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ result: { result: true }, constant_result: [out[body.function_selector]], transaction: { ret: [{}] } }));
+          });
+        });
+      };
+
+      it('reads name, symbol and decimals', async function() {
+        metadata({});
+        expect(await rpc().getTokenInfo({ tokenAddress: TOKEN })).to.deep.equal({ name: 'Tether USD', symbol: 'USDT', decimals: 6 });
+        expect(requests.map(r => r.body.contract_address)).to.deep.equal([TOKEN, TOKEN, TOKEN]);
+      });
+
+      it('reads an empty name and one longer than a word, and decimals up to 255', async function() {
+        const long = 'A token name that is longer than thirty-two bytes \u00e9';
+        metadata({ name: abiString(long), symbol: abiString(''), decimals: word(255n) });
+        expect(await rpc().getTokenInfo({ tokenAddress: TOKEN })).to.deep.equal({ name: long, symbol: '', decimals: 255 });
+      });
+
+      const malformed: Array<[string, { name?: string; symbol?: string; decimals?: string }]> = [
+        ['a name with trailing data', { name: abiString('USDT') + word(0n) }],
+        ['a name at a non-standard offset', { name: word(64n) + word(0n) + abiString('USDT').slice(64) }],
+        ['a name with nonzero padding', { name: abiString('USDT').slice(0, -2) + 'ff' }],
+        ['a name that is not UTF-8', { name: word(32n) + word(1n) + 'ff'.padEnd(64, '0') }],
+        ['a name whose length runs past the data', { name: word(32n) + word(64n) + 'aa'.repeat(32) }],
+        ['a name of only one word', { name: word(32n) }],
+        ['decimals with high bits set', { decimals: 'ff'.repeat(31) + '06' }],
+        ['decimals of two words', { decimals: word(6n) + word(6n) }]
+      ];
+      for (const [name, outs] of malformed) {
+        it(`rejects ${name}`, async function() {
+          metadata(outs);
+          await expectReject(rpc().getTokenInfo({ tokenAddress: TOKEN }), /unexpected (name|symbol|decimals) result/);
+        });
+      }
+
+      it('rejects decimals that do not fit a uint8', async function() {
+        routes['/wallet/triggerconstantcontract'] = constant(word(256n));
+        await expectReject(rpc().getTokenInfo({ tokenAddress: TOKEN }), /unexpected (decimals|name|symbol) result/);
+      });
+    });
+
+    describe('getTokenTransfers', function() {
+      const txid = 'ef'.repeat(32);
+      const info = (log: any[], extra = {}) =>
+        [200, { id: txid, blockNumber: 1000, blockTimeStamp: 5000, fee: 345000, receipt: { result: 'SUCCESS' }, log, ...extra }] as [number, any];
+
+      it('decodes every Transfer of the token from the receipt, exact and in order', async function() {
+        const big = 2n ** 80n + 7n;
+        routes['/wallet/gettransactioninfobyid'] = info([
+          transferLog(FROM, TO, big),
+          transferLog(FROM, TO, 1n, 'ab'.repeat(20)),
+          { address: tokenHex(), topics: ['aa'.repeat(32), addrWord(FROM), addrWord(TO)], data: word(9n) },
+          { address: tokenHex(), topics: [TRANSFER_TOPIC, addrWord(FROM), addrWord(TO), word(3n)], data: '' },
+          transferLog(TO, FROM, 5n),
+          transferLog(FROM, TO, big)
+        ]);
+        expect(await rpc().getTokenTransfers({ txid, tokenAddress: TOKEN })).to.deep.equal({
+          txid,
+          blockHeight: 1000,
+          blockTime: 5000,
+          fee: 345000,
+          result: 'SUCCESS',
+          transfers: [
+            { from: FROM, to: TO, value: big.toString() },
+            { from: TO, to: FROM, value: '5' },
+            { from: FROM, to: TO, value: big.toString() }
+          ]
+        });
+        expect(requests[0].body).to.deep.equal({ value: txid });
+      });
+
+      it('returns no transfers for a reverted transaction', async function() {
+        routes['/wallet/gettransactioninfobyid'] = info([], { result: 'FAILED', receipt: { result: 'REVERT' } });
+        const res = await rpc().getTokenTransfers({ txid, tokenAddress: TOKEN });
+        expect(res).to.include({ result: 'REVERT' });
+        expect(res!.transfers).to.deep.equal([]);
+      });
+
+      it('returns null for a transaction not in a block', async function() {
+        routes['/wallet/gettransactioninfobyid'] = [200, {}];
+        expect(await rpc().getTokenTransfers({ txid, tokenAddress: TOKEN })).to.equal(null);
+      });
+
+      it('rejects a receipt for another transaction', async function() {
+        routes['/wallet/gettransactioninfobyid'] = [200, { id: 'aa'.repeat(32), blockNumber: 1, blockTimeStamp: 1, log: [] }];
+        await expectReject(rpc().getTokenTransfers({ txid, tokenAddress: TOKEN }), /different transaction/);
+      });
+
+      it('rejects a malformed Transfer of the token', async function() {
+        for (const bad of [
+          { ...transferLog(FROM, TO, 1n), data: word(1n) + word(2n) },
+          { ...transferLog(FROM, TO, 1n), topics: [TRANSFER_TOPIC, 'ff'.repeat(32), addrWord(TO)] }
+        ]) {
+          routes['/wallet/gettransactioninfobyid'] = info([bad]);
+          await expectReject(rpc().getTokenTransfers({ txid, tokenAddress: TOKEN }), /malformed Transfer/);
+        }
+      });
+
+      it('rejects a receipt without a valid block or fee', async function() {
+        routes['/wallet/gettransactioninfobyid'] = info([], { blockTimeStamp: -1 });
+        await expectReject(rpc().getTokenTransfers({ txid, tokenAddress: TOKEN }), /unexpected gettransactioninfobyid/);
+      });
     });
   });
 

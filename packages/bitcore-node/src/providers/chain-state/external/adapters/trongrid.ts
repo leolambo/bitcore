@@ -36,6 +36,37 @@ export interface TrxTransferStreamParams {
   args: { startBlock?: number | string; endBlock?: number | string; limit?: number | string; pageSize?: number };
 }
 
+/** A TRC-20 transaction's receipt as the TRX node gives it (TrxRpc.getTokenTransfers). blockTime is ms. */
+export interface TrxTokenReceipt {
+  txid: string;
+  blockHeight: number;
+  blockTime: number;
+  fee: number;
+  result: string | null;
+  /** Every Transfer event of the token, in log order; value is exact, a decimal string */
+  transfers: Array<{ from: string; to: string; value: string }>;
+}
+
+export type TrxTokenReceiptLookup = (txid: string) => Promise<TrxTokenReceipt | null>;
+
+/** One transaction that moved the token: its block and fee, and all of the token's Transfer events in it. */
+export interface TrxTokenTransferRecord {
+  chain: string;
+  network: string;
+  tokenAddress: string;
+  txid: string;
+  blockHeight: number;
+  blockTime: Date;
+  /** TRX the sender paid, in sun */
+  fee: number;
+  transfers: Array<{ from: string; to: string; value: string }>;
+}
+
+export interface TrxTokenTransferStreamParams extends TrxTransferStreamParams {
+  /** The TRC-20 contract, Base58 */
+  tokenAddress: string;
+}
+
 /**
  * TronGrid's indexed account history (GET /v1/accounts/{address}/transactions), for native TRX transfers.
  * Its API key comes from config.externalProviders.trongrid.apiKey; the URL from the network unless the
@@ -63,6 +94,15 @@ export class TronGridAdapter {
   streamTransfers(params: TrxTransferStreamParams): TronGridTransferStream {
     return new TronGridTransferStream(this.baseUrl, this.requestTimeout, params);
   }
+
+  /**
+   * Transactions that moved the TRC-20 token to or from `address`, newest first, one per txid.
+   * TronGrid only says which transactions to look at: its items have no block number or event index. Block,
+   * fee and the events come from each transaction's receipt, which every TronGrid item must match.
+   */
+  streamTokenTransfers(params: TrxTokenTransferStreamParams, getReceipt: TrxTokenReceiptLookup): TronGridTokenTransferStream {
+    return new TronGridTokenTransferStream(this.baseUrl, this.requestTimeout, params, getReceipt);
+  }
 }
 
 function isAllowedUrl(url: string) {
@@ -78,10 +118,17 @@ const upstream = (detail: string) => new AdapterError(NAME, AdapterErrorCode.UPS
 const isWhole = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const optionalNumber = (x: unknown) => (x === undefined || x === null || x === '' ? undefined : Number(x));
 
-function toBase58(address: unknown, field: string): string {
-  if (typeof address === 'string') {
-    const base58 = /^41[0-9a-fA-F]{40}$/.test(address) ? TronWeb.address.fromHex(address) : address;
-    if (Validation.validateAddress('TRX', 'mainnet', base58)) return base58;
+const isTxid = (x: unknown): x is string => typeof x === 'string' && /^[0-9a-fA-F]{64}$/.test(x);
+
+/**
+ * A TronGrid address as Base58. TronWeb.isAddress takes exactly two forms, both checked: Base58 (starts with T)
+ * and 41-prefixed hex (never starts with T). Native transactions may use either; TRC-20 items are documented
+ * as Base58, so base58Only refuses hex there.
+ */
+function toBase58(address: unknown, field: string, base58Only = false): string {
+  if (typeof address === 'string' && TronWeb.isAddress(address)) {
+    if (address.startsWith('T')) return address;
+    if (!base58Only) return TronWeb.address.fromHex(address);
   }
   throw upstream(`invalid ${field} in transaction`);
 }
@@ -91,7 +138,7 @@ function toTransfer(chain: string, network: string, tx: any): TrxTransfer | null
   const contracts = tx?.raw_data?.contract;
   if (!Array.isArray(contracts) || contracts.length !== 1) throw upstream('transaction without exactly one contract');
   if (contracts[0]?.type !== 'TransferContract') return null;
-  if (typeof tx.txID !== 'string' || !/^[0-9a-fA-F]{64}$/.test(tx.txID)) throw upstream('transaction without a valid txID');
+  if (!isTxid(tx.txID)) throw upstream('transaction without a valid txID');
   if (!isWhole(tx.blockNumber)) throw upstream(`transaction ${tx.txID} without a valid blockNumber`);
   if (!isWhole(tx.block_timestamp)) throw upstream(`transaction ${tx.txID} without a valid block_timestamp`);
   const value = contracts[0].parameter?.value || {};
@@ -125,16 +172,16 @@ export class TronGridTransferStream extends ExternalApiStream {
   private fingerprint: string | null = null;
   private seen = new Set<string>();
   private done = false;
-  private invalid?: AdapterError;
-  private startBlock?: number;
-  private endBlock?: number;
+  protected invalid?: AdapterError;
+  protected startBlock?: number;
+  protected endBlock?: number;
   private pageSize: number;
   // Pinned for the whole walk, so transactions that arrive meanwhile cannot shift the pages
   private maxTimestamp = Date.now();
 
-  constructor(baseUrl: string, private requestTimeout: number, private params: TrxTransferStreamParams) {
+  constructor(baseUrl: string, private requestTimeout: number, protected params: TrxTransferStreamParams, path = 'transactions') {
     const { address, args } = params;
-    super(`${baseUrl}/v1/accounts/${encodeURIComponent(address)}/transactions`, {}, { limit: optionalNumber(args.limit) });
+    super(`${baseUrl}/v1/accounts/${encodeURIComponent(address)}/${path}`, {}, { limit: optionalNumber(args.limit) });
     if (!Validation.validateAddress('TRX', params.network, address)) {
       this.invalid = new AdapterError(NAME, AdapterErrorCode.INVALID_REQUEST, `invalid address: ${address}`);
     }
@@ -164,6 +211,7 @@ export class TronGridTransferStream extends ExternalApiStream {
           limit: this.pageSize,
           order_by: 'block_timestamp,desc',
           max_timestamp: this.maxTimestamp,
+          ...this.extraParams(),
           ...(this.fingerprint ? { fingerprint: this.fingerprint } : {})
         },
         headers: apiKey ? { 'TRON-PRO-API-KEY': apiKey } : {},
@@ -177,19 +225,7 @@ export class TronGridTransferStream extends ExternalApiStream {
         throw upstream(body?.success === false ? 'error response' : 'unexpected response');
       }
 
-      const { chain, network } = this.params;
-      for (const tx of body.data) {
-        const transfer = toTransfer(chain, network, tx);
-        if (!transfer) continue;
-        // Newest first, so everything after this is older still
-        if (this.startBlock !== undefined && transfer.blockHeight < this.startBlock) return this.finish();
-        if (this.endBlock !== undefined && transfer.blockHeight > this.endBlock) continue;
-        if (this.seen.has(transfer.txid)) continue;
-        this.seen.add(transfer.txid);
-        if (this.limit && this.results >= this.limit) return this.finish();
-        this.push(transfer);
-        this.results++;
-      }
+      if (await this.handlePage(body.data)) return this.finish();
 
       const next = body.meta?.fingerprint || null;
       if (next && next === this.fingerprint) {
@@ -204,6 +240,119 @@ export class TronGridTransferStream extends ExternalApiStream {
       this.done = true;
       this.emit('error', classify(error, this.requestTimeout));
     }
+  }
+
+  protected extraParams(): Record<string, string> {
+    return {};
+  }
+
+  /** Pushes a page's transfers; true once the walk is complete. */
+  protected async handlePage(data: any[]): Promise<boolean> {
+    const { chain, network } = this.params;
+    for (const tx of data) {
+      const transfer = toTransfer(chain, network, tx);
+      if (!transfer) continue;
+      // Newest first, so everything after this is older still
+      if (this.startBlock !== undefined && transfer.blockHeight < this.startBlock) return true;
+      if (this.endBlock !== undefined && transfer.blockHeight > this.endBlock) continue;
+      if (this.seen.has(transfer.txid)) continue;
+      this.seen.add(transfer.txid);
+      if (this.limit && this.results >= this.limit) return true;
+      this.push(transfer);
+      this.results++;
+    }
+    return false;
+  }
+}
+
+const MAX_UINT256 = 2n ** 256n - 1n;
+
+/** A TronGrid TRC-20 Transfer item, checked; null for other event types (approvals). */
+function toTokenEvent(item: any, tokenAddress: string) {
+  if (item?.type !== 'Transfer') {
+    if (typeof item?.type !== 'string') throw upstream('TRC-20 item without a type');
+    return null;
+  }
+  const txid = item.transaction_id;
+  if (!isTxid(txid)) throw upstream('TRC-20 item without a valid transaction_id');
+  if (item.token_info?.address !== tokenAddress) throw upstream(`TRC-20 item ${txid} is for another contract`);
+  if (!isWhole(item.block_timestamp)) throw upstream(`TRC-20 item ${txid} without a valid block_timestamp`);
+  // An exact uint256 in decimal, as TronGrid documents it; never a JSON number, which may already be rounded
+  const value = item.value;
+  if (typeof value !== 'string' || !/^(0|[1-9][0-9]{0,77})$/.test(value) || BigInt(value) > MAX_UINT256) {
+    throw upstream(`TRC-20 item ${txid} without a valid value`);
+  }
+  return {
+    txid: txid.toLowerCase(),
+    blockTime: item.block_timestamp as number,
+    from: toBase58(item.from, 'from address', true),
+    to: toBase58(item.to, 'to address', true),
+    value
+  };
+}
+
+/** TronGrid's TRC-20 history of one contract, each transaction checked against and filled in from its receipt. */
+export class TronGridTokenTransferStream extends TronGridTransferStream {
+  private receipts = new Map<string, TrxTokenReceipt>();
+
+  constructor(baseUrl: string, requestTimeout: number, protected params: TrxTokenTransferStreamParams, private getReceipt: TrxTokenReceiptLookup) {
+    super(baseUrl, requestTimeout, params, 'transactions/trc20');
+    if (!this.invalid && !Validation.validateAddress('TRX', params.network, params.tokenAddress)) {
+      this.invalid = new AdapterError(NAME, AdapterErrorCode.INVALID_REQUEST, 'invalid token address');
+    }
+  }
+
+  protected extraParams() {
+    return { contract_address: this.params.tokenAddress };
+  }
+
+  private async receipt(txid: string): Promise<TrxTokenReceipt> {
+    let receipt: TrxTokenReceipt | null;
+    try {
+      receipt = await this.getReceipt(txid);
+    } catch (err) {
+      throw err instanceof AdapterError ? err : upstream(`receipt lookup for ${txid} failed`);
+    }
+    if (!receipt) throw upstream(`confirmed TRC-20 transaction ${txid} is not in a block at the node`);
+    if (receipt.result !== 'SUCCESS') {
+      const result = typeof receipt.result === 'string' && /^[A-Z_]{1,64}$/.test(receipt.result) ? receipt.result : 'UNKNOWN';
+      throw upstream(`TRC-20 transaction ${txid} has receipt result ${result}`);
+    }
+    return receipt;
+  }
+
+  protected async handlePage(data: any[]): Promise<boolean> {
+    const { chain, network, tokenAddress } = this.params;
+    for (const item of data) {
+      const event = toTokenEvent(item, tokenAddress);
+      if (!event) continue;
+      const first = !this.receipts.has(event.txid);
+      if (first) this.receipts.set(event.txid, await this.receipt(event.txid));
+      const receipt = this.receipts.get(event.txid)!;
+      if (receipt.blockTime !== event.blockTime) throw upstream(`TRC-20 item ${event.txid} has another block time than its receipt`);
+      if (!receipt.transfers.some(t => t.from === event.from && t.to === event.to && t.value === event.value)) {
+        throw upstream(`TRC-20 item ${event.txid} is not in its receipt`);
+      }
+      // Later items of the same transaction are events already taken from its receipt
+      if (!first) continue;
+      // Newest first, so everything after this is older still
+      if (this.startBlock !== undefined && receipt.blockHeight < this.startBlock) return true;
+      if (this.endBlock !== undefined && receipt.blockHeight > this.endBlock) continue;
+      if (this.limit && this.results >= this.limit) return true;
+      const record: TrxTokenTransferRecord = {
+        chain,
+        network,
+        tokenAddress,
+        txid: event.txid,
+        blockHeight: receipt.blockHeight,
+        blockTime: new Date(receipt.blockTime),
+        fee: receipt.fee,
+        transfers: receipt.transfers.map(t => ({ ...t }))
+      };
+      this.push(record);
+      this.results++;
+    }
+    return false;
   }
 }
 
