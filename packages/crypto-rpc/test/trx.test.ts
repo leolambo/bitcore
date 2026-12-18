@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import http from 'http';
+import util from 'util';
 import { AddressInfo } from 'net';
 import { Deriver, Transactions } from '@bitpay-labs/crypto-wallet-core';
 import { expect } from 'chai';
@@ -137,9 +138,10 @@ describe('TRX RPC', function() {
       await expectReject(rpc().getBalance({ address: FROM }), /balance/);
     });
 
-    it('surfaces node errors', async function() {
+    it('surfaces node errors without repeating the node\'s text', async function() {
       routes['/wallet/getaccount'] = [200, { Error: 'class org.tron.Something : boom' }];
-      await expectReject(rpc().getBalance({ address: FROM }), /boom/);
+      const err = await rejection(rpc().getBalance({ address: FROM }));
+      expect(err.message).to.equal('TRX node getaccount failed: error response');
     });
 
     it('surfaces HTTP failures', async function() {
@@ -209,6 +211,13 @@ describe('TRX RPC', function() {
       routes['/wallet/getchainparameters'] = [200, params()];
       expect(await rpc().estimateFee()).to.equal(1_000_000);
     });
+
+    it('refuses a fee rate it cannot hold exactly', async function() {
+      const body = params();
+      (body.chainParameter[0] as any).value = Math.floor(Number.MAX_SAFE_INTEGER / 1000) + 1;
+      routes['/wallet/getchainparameters'] = [200, body];
+      await expectReject(rpc().estimateFee(), /exact/);
+    });
   });
 
   describe('sendRawTransaction', function() {
@@ -225,10 +234,17 @@ describe('TRX RPC', function() {
       await expectReject(rpc().sendRawTransaction({ rawTx: unsignedTx() }), /txid/);
     });
 
-    it('surfaces the node rejection, decoding its hex message', async function() {
+    it('surfaces the node rejection by its code only', async function() {
       const message = Buffer.from('Validate signature error').toString('hex');
       routes['/wallet/broadcasthex'] = [200, { result: false, code: 'SIGERROR', message }];
-      await expectReject(rpc().sendRawTransaction({ rawTx: unsignedTx() }), /SIGERROR: Validate signature error/);
+      const err = await rejection(rpc().sendRawTransaction({ rawTx: unsignedTx() }));
+      expect(err.message).to.equal('TRX broadcast rejected: SIGERROR');
+      expect(err.code).to.equal('SIGERROR');
+    });
+
+    it('does not repeat a rejection code that is not a plain code', async function() {
+      routes['/wallet/broadcasthex'] = [200, { result: false, code: 'key=synthetic-key', message: '' }];
+      expect((await rejection(rpc().sendRawTransaction({ rawTx: unsignedTx() }))).message).to.equal('TRX broadcast rejected: UNKNOWN');
     });
 
     it('rejects input that is not a TRX transaction without asking the node', async function() {
@@ -297,7 +313,7 @@ describe('TRX RPC', function() {
     it('times out a request that never answers', async function() {
       routes[ACCOUNT] = 'hang';
       const client = new TrxRpc({ protocol: 'http', host: '127.0.0.1', port, timeout: 200 });
-      await expectReject(client.getBalance({ address: FROM }), /timeout/);
+      await expectReject(client.getBalance({ address: FROM }), /timed out/);
     });
 
     // Gateways (TronGrid and others) can answer 200 with an error body. None of these may read as an
@@ -326,6 +342,65 @@ describe('TRX RPC', function() {
       });
     }
 
+    // The node routes answer some failures with res.json(err), and anything may log the error: nothing on it
+    // may carry the request (headers hold provider keys) or the provider's own text.
+    describe('error hygiene', function() {
+      const KEY = 'synthetic-key-0123456789';
+      const keyed = (extra = {}) => new TrxRpc({ protocol: 'http', host: '127.0.0.1', port, headers: { 'TRON-PRO-API-KEY': KEY }, ...extra });
+      const assertClean = (err: any) => {
+        expect(err).to.be.instanceOf(Error);
+        for (const view of [JSON.stringify(err), util.inspect(err, { depth: 10, showHidden: true }), String(err.stack), err.message]) {
+          expect(view).to.not.include(KEY);
+          expect(view).to.not.include('upstream-text');
+        }
+        for (const prop of ['config', 'request', 'response', 'cause', 'headers']) {
+          expect(err).to.not.have.property(prop);
+        }
+      };
+
+      for (const [name, status, body] of [
+        ['auth', 401, { Error: `upstream-text ${KEY}` }],
+        ['throttle', 429, `upstream-text ${KEY}`],
+        ['outage', 503, '<html>upstream-text</html>']
+      ] as Array<[string, number, any]>) {
+        it(`keeps the request and body out of a ${name} error, but keeps its status`, async function() {
+          routes[ACCOUNT] = [status, body];
+          const err = await rejection(keyed().getBalance({ address: FROM }));
+          assertClean(err);
+          expect(err.message).to.equal(`TRX node getaccount failed: HTTP ${status}`);
+          expect(err.status).to.equal(status);
+        });
+      }
+
+      it('keeps the request out of a timeout error', async function() {
+        routes[ACCOUNT] = 'hang';
+        const err = await rejection(keyed({ timeout: 200 }).getBalance({ address: FROM }));
+        assertClean(err);
+        expect(err.message).to.equal('TRX node getaccount failed: timed out');
+      });
+
+      it('keeps the request out of a connection error', async function() {
+        const closed = new TrxRpc({ protocol: 'http', host: '127.0.0.1', port: await unusedPort(), headers: { 'TRON-PRO-API-KEY': KEY } });
+        const err = await rejection(closed.getTip());
+        assertClean(err);
+        expect(err.message).to.equal('TRX node getnowblock failed: request failed (ECONNREFUSED)');
+      });
+
+      it('keeps provider text out of a 200 error body', async function() {
+        routes[ACCOUNT] = [200, { Success: false, Error: `upstream-text ${KEY}`, StatusCode: 401 }];
+        const err = await rejection(keyed().getAccountInfo({ address: FROM }));
+        assertClean(err);
+        expect(err.message).to.equal('TRX node getaccount failed: error response');
+      });
+
+      it('keeps provider text out of a broadcast rejection', async function() {
+        routes['/wallet/broadcasthex'] = [200, { result: false, code: 'CONTRACT_VALIDATE_ERROR', message: Buffer.from(`upstream-text ${KEY}`).toString('hex') }];
+        const err = await rejection(keyed().sendRawTransaction({ rawTx: unsignedTx() }));
+        assertClean(err);
+        expect(err.message).to.equal('TRX broadcast rejected: CONTRACT_VALIDATE_ERROR');
+      });
+    });
+
     it('rejects an account answer for a different address', async function() {
       routes[ACCOUNT] = [200, { address: TO, balance: 5 }];
       await expectReject(rpc().getAccountInfo({ address: FROM }), /different account/);
@@ -349,6 +424,15 @@ async function unusedPort() {
   const { port } = probe.address() as AddressInfo;
   await new Promise(resolve => probe.close(resolve));
   return port;
+}
+
+async function rejection(promise: Promise<unknown>): Promise<any> {
+  try {
+    await promise;
+  } catch (err) {
+    return err;
+  }
+  return expect.fail('expected a rejection');
 }
 
 async function expectReject(promise: Promise<unknown>, pattern: RegExp) {

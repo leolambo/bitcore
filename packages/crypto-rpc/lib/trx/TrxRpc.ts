@@ -49,6 +49,37 @@ const CHAIN_PARAMETERS: { [key in keyof TrxChainParameters]: string } = {
   createNewAccountBandwidthRate: 'getCreateNewAccountBandwidthRate'
 };
 
+/**
+ * The only error TrxRpc throws for a node call. It holds no request, response or cause: the node routes answer
+ * some failures with res.json(err), and a request's headers carry provider keys.
+ */
+export class TrxRpcError extends Error {
+  /** HTTP status, when the node answered with one */
+  status?: number;
+  /** java-tron's rejection code, or the network error code */
+  code?: string;
+
+  constructor(message: string, fields: { status?: number; code?: string } = {}) {
+    super(message);
+    this.name = 'TrxRpcError';
+    if (fields.status !== undefined) this.status = fields.status;
+    if (fields.code !== undefined) this.code = fields.code;
+  }
+}
+
+/** A failed request as a TrxRpcError: status or a plain network code, never the request or the body. */
+function requestError(path: string, err: any): TrxRpcError {
+  const status = err?.response?.status;
+  if (Number.isInteger(status)) {
+    return new TrxRpcError(`TRX node ${path} failed: HTTP ${status}`, { status });
+  }
+  const code = typeof err?.code === 'string' && /^[A-Z_]{1,32}$/.test(err.code) ? err.code : undefined;
+  if (code === 'ECONNABORTED' || code === 'ETIMEDOUT' || code === 'ERR_CANCELED') {
+    return new TrxRpcError(`TRX node ${path} failed: timed out`, { code });
+  }
+  return new TrxRpcError(`TRX node ${path} failed: request failed${code ? ` (${code})` : ''}`, code ? { code } : {});
+}
+
 const isWhole = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const isHex32 = (x: unknown): x is string => typeof x === 'string' && /^[0-9a-f]{64}$/i.test(x);
 
@@ -80,7 +111,12 @@ export class TrxRpc {
   }
 
   private async call(path: string, payload: object = {}, method: 'get' | 'post' = 'post'): Promise<any> {
-    const res: any = await this.tronWeb.fullNode.request(`wallet/${path}`, payload, method);
+    let res: any;
+    try {
+      res = await this.tronWeb.fullNode.request(`wallet/${path}`, payload, method);
+    } catch (err) {
+      throw requestError(path, err);
+    }
     if (res == null || typeof res !== 'object' || Array.isArray(res)) {
       throw new Error(`TRX node returned an unexpected ${path} response`);
     }
@@ -90,7 +126,8 @@ export class TrxRpc {
     const failed = res.Error || res.error || res.Success === false || res.success === false || status >= 400 ||
       (res.message !== undefined && res.result === undefined);
     if (failed) {
-      throw new Error(`TRX node ${path} failed: ${res.Error || res.error || res.message || `status ${status}`}`);
+      // Not the provider's text: it can echo the request, key included
+      throw new TrxRpcError(`TRX node ${path} failed: error response`);
     }
     return res;
   }
@@ -170,7 +207,11 @@ export class TrxRpc {
 
   /** Bandwidth price as sun per kB, the unit wallets use for fee rates. */
   async estimateFee(): Promise<number> {
-    return (await this.getChainParameters()).transactionFee * 1000;
+    const rate = (await this.getChainParameters()).transactionFee * 1000;
+    if (!Number.isSafeInteger(rate)) {
+      throw new Error('TRX fee rate is not an exact whole number of sun');
+    }
+    return rate;
   }
 
   /** Broadcasts the signed transaction byte for byte and returns its txid. */
@@ -186,10 +227,9 @@ export class TrxRpc {
     }
     const res = await this.call('broadcasthex', { transaction: rawTx });
     if (res.result !== true) {
-      const message = typeof res.message === 'string' && /^([0-9a-f]{2})+$/i.test(res.message)
-        ? Buffer.from(res.message, 'hex').toString('utf8')
-        : res.message;
-      throw new Error(`TRX broadcast rejected: ${res.code || 'UNKNOWN'}: ${message || 'no reason given'}`);
+      // java-tron's response codes (e.g. SIGERROR, DUP_TRANSACTION_ERROR); its message is free text and left out
+      const code = typeof res.code === 'string' && /^[A-Z_]{1,64}$/.test(res.code) ? res.code : 'UNKNOWN';
+      throw new TrxRpcError(`TRX broadcast rejected: ${code}`, { code });
     }
     if (typeof res.txid !== 'string' || res.txid.toLowerCase() !== txid) {
       throw new Error('TRX node returned a txid that does not match the transaction');
