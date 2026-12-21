@@ -40,6 +40,11 @@ import type { Key } from '../../types/derivation';
 
 const SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141n;
 
+const HEX_DIGITS = /^[0-9a-f]*$/i;
+/** `value` is exactly `bytes` bytes written as hex digits. */
+const isHexOfBytes = (value: unknown, bytes: number): boolean =>
+  typeof value === 'string' && value.length === bytes * 2 && HEX_DIGITS.test(value);
+
 function sha256(buf: Buffer): Buffer {
   return createHash('sha256').update(buf).digest();
 }
@@ -49,7 +54,7 @@ export class TRXTxProvider {
   private validation = new TrxValidation();
 
   /** The 21-byte 41-prefixed hex form tronweb's encoder takes. */
-  private addressToHex(address: string, name: string): string {
+  protected addressToHex(address: string, name: string): string {
     if (!this.validation.validateAddress('mainnet', address)) {
       throw new Error(`Invalid TRX ${name} address: ${address}`);
     }
@@ -74,11 +79,50 @@ export class TRXTxProvider {
     return Number(value);
   }
 
-  private bytesToAddress(bytes: Buffer): string {
+  protected bytesToAddress(bytes: Buffer): string {
     return BitcoreLib.encoding.Base58Check.encode(bytes);
   }
 
-  private splitTx(tx: string): { raw: Buffer; signatures: Buffer[] } {
+  /** The TAPOS reference and timing fields every TRON transaction signs. */
+  protected checkTapos(params: { refBlockBytes: string; refBlockHash: string; expiration: number; timestamp: number }) {
+    const { refBlockBytes, refBlockHash, expiration, timestamp } = params;
+    if (!isHexOfBytes(refBlockBytes, 2)) {
+      throw new Error('refBlockBytes must be 2 bytes of hex');
+    }
+    if (!isHexOfBytes(refBlockHash, 8)) {
+      throw new Error('refBlockHash must be 8 bytes of hex');
+    }
+    if (!Number.isSafeInteger(timestamp) || timestamp <= 0) {
+      throw new Error('timestamp must be a positive integer (ms)');
+    }
+    if (!Number.isSafeInteger(expiration) || expiration <= timestamp) {
+      throw new Error('expiration must be an integer (ms) after timestamp');
+    }
+  }
+
+  /** raw_data's fields, its one contract's type, type_url and value, and the signatures. Nothing is re-encoded. */
+  protected decodeContract(tx: string) {
+    const { raw, signatures } = this.splitTx(tx);
+    const rawFields = decodeFields(raw);
+    const contract = decodeFields(only(rawFields, RAW_CONTRACT, WIRE_BYTES, 'contract') as Buffer);
+    const type = only(contract, CONTRACT_TYPE, WIRE_VARINT, 'contract type') as bigint;
+    const parameter = decodeFields(only(contract, CONTRACT_PARAMETER, WIRE_BYTES, 'contract parameter') as Buffer);
+    const typeUrl = (only(parameter, ANY_TYPE_URL, WIRE_BYTES, 'type_url') as Buffer).toString();
+    const value = only(parameter, ANY_VALUE, WIRE_BYTES, 'contract value') as Buffer;
+    return {
+      rawFields,
+      type,
+      typeUrl,
+      value,
+      signatures: signatures.map(s => s.toString('hex')),
+      refBlockBytes: (only(rawFields, RAW_REF_BLOCK_BYTES, WIRE_BYTES, 'ref_block_bytes') as Buffer).toString('hex'),
+      refBlockHash: (only(rawFields, RAW_REF_BLOCK_HASH, WIRE_BYTES, 'ref_block_hash') as Buffer).toString('hex'),
+      expiration: toSafeNumber(only(rawFields, RAW_EXPIRATION, WIRE_VARINT, 'expiration') as bigint, 'expiration'),
+      timestamp: toSafeNumber(only(rawFields, RAW_TIMESTAMP, WIRE_VARINT, 'timestamp') as bigint, 'timestamp')
+    };
+  }
+
+  protected splitTx(tx: string): { raw: Buffer; signatures: Buffer[] } {
     if (typeof tx !== 'string' || !/^([0-9a-f]{2})+$/i.test(tx)) {
       throw new Error('TRX transaction must be a hex string');
     }
@@ -129,18 +173,7 @@ export class TRXTxProvider {
     }
     const { address, amount } = recipients[0];
     const sun = this.parseAmount(amount);
-    if (typeof refBlockBytes !== 'string' || !/^[0-9a-f]{4}$/i.test(refBlockBytes)) {
-      throw new Error('refBlockBytes must be 2 bytes of hex');
-    }
-    if (typeof refBlockHash !== 'string' || !/^[0-9a-f]{16}$/i.test(refBlockHash)) {
-      throw new Error('refBlockHash must be 8 bytes of hex');
-    }
-    if (!Number.isSafeInteger(timestamp) || timestamp <= 0) {
-      throw new Error('timestamp must be a positive integer (ms)');
-    }
-    if (!Number.isSafeInteger(expiration) || expiration <= timestamp) {
-      throw new Error('expiration must be an integer (ms) after timestamp');
-    }
+    this.checkTapos(params);
 
     const pb = txJsonToPb({
       raw_data: {
@@ -173,26 +206,21 @@ export class TRXTxProvider {
 
   /** Reads a native TRX transfer. Throws for any other contract type. */
   decode(tx: string) {
-    const { raw, signatures } = this.splitTx(tx);
-    const rawFields = decodeFields(raw);
-    const contract = decodeFields(only(rawFields, RAW_CONTRACT, WIRE_BYTES, 'contract') as Buffer);
-    const type = only(contract, CONTRACT_TYPE, WIRE_VARINT, 'contract type') as bigint;
-    const parameter = decodeFields(only(contract, CONTRACT_PARAMETER, WIRE_BYTES, 'contract parameter') as Buffer);
-    const typeUrl = (only(parameter, ANY_TYPE_URL, WIRE_BYTES, 'type_url') as Buffer).toString();
+    const { type, typeUrl, value, signatures, refBlockBytes, refBlockHash, expiration, timestamp } = this.decodeContract(tx);
     if (type !== BigInt(TRANSFER_CONTRACT) || typeUrl !== TRANSFER_CONTRACT_TYPE_URL) {
       throw new Error('Only native TransferContract transactions are supported for TRX');
     }
-    const transfer = decodeFields(only(parameter, ANY_VALUE, WIRE_BYTES, 'contract value') as Buffer);
+    const transfer = decodeFields(value);
     return {
       contractType: 'TransferContract',
       from: this.bytesToAddress(only(transfer, TRANSFER_OWNER, WIRE_BYTES, 'owner_address') as Buffer),
       to: this.bytesToAddress(only(transfer, TRANSFER_TO, WIRE_BYTES, 'to_address') as Buffer),
       amount: toSafeNumber(only(transfer, TRANSFER_AMOUNT, WIRE_VARINT, 'amount') as bigint, 'amount'),
-      refBlockBytes: (only(rawFields, RAW_REF_BLOCK_BYTES, WIRE_BYTES, 'ref_block_bytes') as Buffer).toString('hex'),
-      refBlockHash: (only(rawFields, RAW_REF_BLOCK_HASH, WIRE_BYTES, 'ref_block_hash') as Buffer).toString('hex'),
-      expiration: toSafeNumber(only(rawFields, RAW_EXPIRATION, WIRE_VARINT, 'expiration') as bigint, 'expiration'),
-      timestamp: toSafeNumber(only(rawFields, RAW_TIMESTAMP, WIRE_VARINT, 'timestamp') as bigint, 'timestamp'),
-      signatures: signatures.map(s => s.toString('hex'))
+      refBlockBytes,
+      refBlockHash,
+      expiration,
+      timestamp,
+      signatures
     };
   }
 
