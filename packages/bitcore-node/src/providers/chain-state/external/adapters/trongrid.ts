@@ -47,6 +47,13 @@ export interface TrxTokenReceipt {
   transfers: Array<{ from: string; to: string; value: string }>;
 }
 
+/**
+ * A receipt lookup failure that may pass on its own (the node is busy, slow, throttling or unreachable for a
+ * moment). A lookup throws this for those only; the token history retries them, and nothing else.
+ */
+export class TransientReceiptError extends AdapterError {}
+
+/** A TRC-20 receipt, or null when the node has no block for the transaction (yet). */
 export type TrxTokenReceiptLookup = (txid: string) => Promise<TrxTokenReceipt | null>;
 
 /** One transaction that moved the token: its block and fee, and all of the token's Transfer events in it. */
@@ -174,6 +181,9 @@ export class TronGridTransferStream extends ExternalApiStream {
   private fingerprint: string | null = null;
   private seen = new Set<string>();
   private done = false;
+  // A page is being read; and Node asked for more meanwhile
+  private reading = false;
+  private readAgain = false;
   protected invalid?: AdapterError;
   protected startBlock?: number;
   protected endBlock?: number;
@@ -197,7 +207,30 @@ export class TronGridTransferStream extends ExternalApiStream {
     this.push(null);
   }
 
+  /**
+   * Node asks again whenever a push leaves room, which can be while a page is still being read (TRC-20 pages
+   * wait on receipts). One page is read at a time, never the same page twice; and a page that pushes nothing
+   * (only other contracts) is followed by the next, since Node would otherwise wait for a push forever.
+   */
   async _read() {
+    if (this.reading) {
+      this.readAgain = true;
+      return;
+    }
+    this.reading = true;
+    try {
+      let pushed: number;
+      do {
+        this.readAgain = false;
+        pushed = this.results;
+        await this.readPage();
+      } while (!this.done && (this.readAgain || this.results === pushed));
+    } finally {
+      this.reading = false;
+    }
+  }
+
+  private async readPage() {
     if (this.done) return;
     if (this.invalid) {
       this.done = true;
@@ -299,7 +332,12 @@ function toTokenEvent(item: any, tokenAddress: string) {
 
 /** TronGrid's TRC-20 history of one contract, each transaction checked against and filled in from its receipt. */
 export class TronGridTokenTransferStream extends TronGridTransferStream {
+  /** Waits before each repeat of a receipt lookup that failed for a passing reason: at most three lookups a txid. */
+  static RECEIPT_RETRY_DELAYS_MS = [500, 1000];
+  /** Repeated lookups allowed in one walk, so a wallet with many transfers cannot multiply its node calls. */
+  static RECEIPT_RETRY_BUDGET = 10;
   private receipts = new Map<string, TrxTokenReceipt>();
+  private retriesLeft = TronGridTokenTransferStream.RECEIPT_RETRY_BUDGET;
 
   constructor(baseUrl: string, requestTimeout: number, protected params: TrxTokenTransferStreamParams, private getReceipt: TrxTokenReceiptLookup) {
     super(baseUrl, requestTimeout, params, 'transactions/trc20');
@@ -312,18 +350,38 @@ export class TronGridTokenTransferStream extends TronGridTransferStream {
     return { contract_address: this.params.tokenAddress };
   }
 
+  /**
+   * The node's receipt for a transaction TronGrid listed. A lookup that failed for a passing reason
+   * (TransientReceiptError), or a node with no block for it yet, is tried again a few times within the walk's
+   * budget; anything else fails the history at once.
+   */
   private async receipt(txid: string): Promise<TrxTokenReceipt> {
-    let receipt: TrxTokenReceipt | null;
-    try {
-      receipt = await this.getReceipt(txid);
-    } catch (err) {
-      throw err instanceof AdapterError ? err : upstream(`receipt lookup for ${txid} failed`);
+    const delays = TronGridTokenTransferStream.RECEIPT_RETRY_DELAYS_MS;
+    for (let attempt = 0; ; attempt++) {
+      let receipt: TrxTokenReceipt | null = null;
+      let failure: AdapterError;
+      // A node behind TronGrid has no block for it yet: that passes too
+      let transient = true;
+      try {
+        receipt = await this.getReceipt(txid);
+        failure = upstream(`confirmed TRC-20 transaction ${txid} is not in a block at the node`);
+      } catch (err) {
+        failure = err instanceof AdapterError ? err : upstream(`receipt lookup for ${txid} failed`);
+        transient = err instanceof TransientReceiptError;
+      }
+      if (receipt) {
+        // A receipt that was read is the node's answer: never asked for again
+        if (receipt.result !== 'SUCCESS') {
+          throw upstream(`TRC-20 transaction ${txid} has receipt result ${receiptResultCode(receipt.result)}`);
+        }
+        return receipt;
+      }
+      if (!transient || attempt >= delays.length || this.retriesLeft <= 0) {
+        throw failure;
+      }
+      this.retriesLeft--;
+      await new Promise(resolve => setTimeout(resolve, delays[attempt]));
     }
-    if (!receipt) throw upstream(`confirmed TRC-20 transaction ${txid} is not in a block at the node`);
-    if (receipt.result !== 'SUCCESS') {
-      throw upstream(`TRC-20 transaction ${txid} has receipt result ${receiptResultCode(receipt.result)}`);
-    }
-    return receipt;
   }
 
   protected async handlePage(data: any[]): Promise<boolean> {

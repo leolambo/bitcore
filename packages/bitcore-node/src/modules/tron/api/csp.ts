@@ -1,7 +1,7 @@
 import { CryptoRpc } from '@bitpay-labs/crypto-rpc';
 import { Utils, Validation } from '@bitpay-labs/crypto-wallet-core';
 import { AdapterError, AdapterErrorCode, AllProvidersUnavailableError } from '../../../providers/chain-state/external/adapters/errors';
-import { TronGridAdapter, TrxTokenReceiptLookup, TrxTokenTransferRecord } from '../../../providers/chain-state/external/adapters/trongrid';
+import { TransientReceiptError, TronGridAdapter, TrxTokenReceiptLookup, TrxTokenTransferRecord } from '../../../providers/chain-state/external/adapters/trongrid';
 import { ExternalApiStream, MergedStream } from '../../../providers/chain-state/external/streams/apiStream';
 import { InternalStateProvider } from '../../../providers/chain-state/internal/internal';
 import { Config } from '../../../services/config';
@@ -304,8 +304,7 @@ export class TRXStateProvider extends InternalStateProvider implements IChainSta
       try {
         return await this.getRpc(network).getTokenTransfers({ txid, tokenAddress });
       } catch (err: any) {
-        // TrxRpc's messages are its own, never the node's text
-        throw new AdapterError('TRX node', AdapterErrorCode.UPSTREAM, err?.message || 'receipt lookup failed');
+        throw receiptLookupError(err);
       }
     };
   }
@@ -352,6 +351,32 @@ export function checkTokenTransferEnergyParams(params: TokenTransferEnergyParams
  * The request's TRC-20 contract (Base58), if any. Anything else is refused (400) before any provider call,
  * rather than ignored, which would pass native rows off as that token's.
  */
+// Network failures TrxRpc reports by code that pass on their own: a dropped, refused or unresolved connection
+const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'EPIPE']);
+const TIMEOUT_CODES = new Set(['ECONNABORTED', 'ETIMEDOUT', 'ERR_CANCELED']);
+
+/**
+ * A failed receipt lookup as an AdapterError, from the status or network code TrxRpc (TrxRpcError) gives it.
+ * Throttling, timeouts, server errors and dropped connections may pass, so they are TransientReceiptErrors and
+ * the token history retries them; a rejected key, any other status and a malformed answer do not. The
+ * message is TrxRpc's own, never the node's text.
+ */
+export function receiptLookupError(err: any): AdapterError {
+  const NAME = 'TRX node';
+  const message = typeof err?.message === 'string' && err.message ? err.message : 'receipt lookup failed';
+  const status = err?.status;
+  const code = err?.code;
+  if (Number.isInteger(status)) {
+    if (status === 401 || status === 403) return new AdapterError(NAME, AdapterErrorCode.AUTH, message);
+    if (status === 429) return new TransientReceiptError(NAME, AdapterErrorCode.RATE_LIMIT, message);
+    if (status >= 500) return new TransientReceiptError(NAME, AdapterErrorCode.UPSTREAM, message);
+    return new AdapterError(NAME, AdapterErrorCode.UPSTREAM, message);
+  }
+  if (TIMEOUT_CODES.has(code)) return new TransientReceiptError(NAME, AdapterErrorCode.TIMEOUT, message);
+  if (TRANSIENT_NETWORK_CODES.has(code)) return new TransientReceiptError(NAME, AdapterErrorCode.UPSTREAM, message);
+  return new AdapterError(NAME, AdapterErrorCode.UPSTREAM, message);
+}
+
 function tokenAddressOf(args: { tokenAddress?: unknown }, network: string): string | undefined {
   const { tokenAddress } = args;
   if (tokenAddress === undefined) return undefined;
