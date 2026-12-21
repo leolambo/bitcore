@@ -330,4 +330,54 @@ describe('TRX wallet service', function() {
       estimate.args.every(([opts]) => opts.network === 'nile').should.equal(true);
     });
   });
+  // TRC-20 amounts are exact strings of base units end to end, including through the history cache in Mongo
+  describe('TRC-20 exact amounts', function() {
+    // A public mainnet contract address used only as a string; nothing is fetched
+    const TOKEN = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf';
+    const BIG = (2n ** 80n + 3n).toString();
+    const HEIGHT = 1000;
+    let server: WalletService;
+    let address: string;
+
+    beforeEach(async function() {
+      ({ server } = await helpers.createAndJoinWallet(1, 1, { coin: 'trx' }));
+      address = (await call(server, 'createAddress', {})).address;
+      blockchainExplorer.getBlockchainHeight = sinon.stub().callsArgWith(0, null, HEIGHT, 'hash');
+    });
+
+    it('should give token balances as exact strings, and native balances as numbers still', async function() {
+      blockchainExplorer.getBalance = sinon.stub().callsFake((wallet, cb) => cb(null, wallet.tokenAddress === TOKEN
+        ? { balance: BIG, confirmed: BIG, unconfirmed: '0' }
+        : { balance: 5000000, confirmed: 5000000, unconfirmed: 0 }));
+      const token = await call(server, 'getBalance', { tokenAddress: TOKEN });
+      token.should.deep.include({ totalAmount: BIG, availableAmount: BIG, lockedAmount: '0' });
+      token.byAddress.should.deep.equal([{ address, path: 'm/0/0', amount: BIG }]);
+      (await call(server, 'getStatus', { tokenAddress: TOKEN })).balance.totalAmount.should.equal(BIG);
+      const native = await call(server, 'getBalance', {});
+      native.should.deep.include({ totalAmount: 5000000, availableAmount: 5000000, lockedAmount: 0 });
+    });
+
+    it('should keep token history amounts exact through the history cache, with TRX fees as numbers', async function() {
+      // Lines as V8.getTransactions parses them from bitcore-node, deep enough to be cached
+      const lines = [
+        { txid: 'a'.repeat(64), chain: 'TRX', network: 'livenet', height: 900, blockTime: new Date(1_700_000_000_000).toISOString(), category: 'receive', satoshis: BIG, fee: 345000, from: 'TKcEU8ekq2ZoFzLSGFYCUY6aocJBX9X31b', address, tokenAddress: TOKEN },
+        { txid: 'b'.repeat(64), chain: 'TRX', network: 'livenet', height: 899, blockTime: new Date(1_699_999_997_000).toISOString(), category: 'send', satoshis: '-9007199254740993', fee: 7, from: address, address: 'TKcEU8ekq2ZoFzLSGFYCUY6aocJBX9X31b', tokenAddress: TOKEN }
+      ];
+      const getTransactions = sinon.stub().callsFake((wallet, _startBlock, cb) => cb(null, wallet.tokenAddress === TOKEN ? lines.map(l => ({ ...l })) : []));
+      blockchainExplorer.getTransactions = getTransactions;
+      const history = () => new Promise<{ txs: any[]; fromCache: boolean }>((resolve, reject) =>
+        server.getTxHistory({ tokenAddress: TOKEN }, (err, txs, fromCache) => (err ? reject(err) : resolve({ txs, fromCache }))));
+      const summary = (txs: any[]) => txs.map(t => [t.txid[0], t.action, t.amount, t.fees, t.outputs.map(o => o.amount)]);
+      const expected = [['a', 'received', BIG, 345000, [BIG]], ['b', 'sent', '9007199254740993', 7, ['9007199254740993']]];
+
+      const first = await history();
+      first.fromCache.should.equal(false);
+      summary(first.txs).should.deep.equal(expected);
+      const second = await history();
+      second.fromCache.should.equal(true);
+      summary(second.txs).should.deep.equal(expected);
+      // The native history is cached apart and has none of it
+      (await call(server, 'getTxHistory', {})).should.deep.equal([]);
+    });
+  });
 });

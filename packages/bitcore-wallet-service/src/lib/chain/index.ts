@@ -163,6 +163,11 @@ class ChainProxy {
     return this.get(chain).getMissingExplorerError?.();
   }
 
+  /** The chain's amount policy for a (token) history, if it has one; otherwise amounts are numbers. */
+  getHistoryAmounts(chain: string, opts: { tokenAddress?: string }) {
+    return this.get(chain)?.getHistoryAmounts?.(opts);
+  }
+
   async getTxCreateFields(server: WalletService, wallet: IWallet, opts): Promise<Record<string, unknown>> {
     return (await this.get(wallet.chain).getTxCreateFields?.(server, wallet, opts)) || {};
   }

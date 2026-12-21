@@ -1,5 +1,5 @@
 import { BitcoreLib, Deriver, Transactions, Validation } from '@bitpay-labs/crypto-wallet-core';
-import { IChain } from '../../../types/chain';
+import { IChain, IHistoryAmounts } from '../../../types/chain';
 import { Defaults } from '../../common/defaults';
 import { ClientError } from '../../errors/clienterror';
 import { Errors } from '../../errors/errordefinitions';
@@ -12,15 +12,45 @@ const SIGNATURE_FIELD_BYTES = 67;
 
 const isNonNegativeInteger = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const sumBig = (xs: Array<number | string | bigint | undefined>) => xs.reduce<bigint>((sum, x) => sum + BigInt(x || 0), 0n);
+/** x as a bigint if it is a safe integer, a bigint or a digit string; undefined if it is anything else. */
+const toExactBig = (x: unknown): bigint | undefined =>
+  Number.isSafeInteger(x) ? BigInt(x as number) : typeof x === 'bigint' ? x : typeof x === 'string' && /^-?\d+$/.test(x) ? BigInt(x) : undefined;
 /**
- * x (a number, bigint or digit string) as a number of sun (or of `unit`), if a number holds it exactly
- * (|x| <= 2^53 - 1); throws otherwise rather than round.
+ * x (a number, bigint or digit string) as a number of sun, if a number holds it exactly (|x| <= 2^53 - 1);
+ * throws otherwise rather than round.
  */
-const exactSun = (x: unknown, what: string, unit = 'sun'): number => {
-  if (Number.isSafeInteger(x)) return x as number;
-  const big = typeof x === 'bigint' ? x : typeof x === 'string' && /^-?\d+$/.test(x) ? BigInt(x) : undefined;
+const exactSun = (x: unknown, what: string): number => {
+  const big = toExactBig(x);
   if (big !== undefined && big >= BigInt(Number.MIN_SAFE_INTEGER) && big <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(big);
-  throw new Error(`TRX ${what} is not an exact whole number of ${unit}`);
+  throw new Error(`TRX ${what} is not an exact whole number of sun`);
+};
+/**
+ * TRC-20 history amounts: bitcore-node writes them as exact decimal strings of base units (far past 2^53), and
+ * they stay exact strings here. Every row must carry one.
+ */
+const TRC20_HISTORY_AMOUNTS: IHistoryAmounts = {
+  check(tx) {
+    if (typeof tx.satoshis !== 'string' || !/^-?\d+$/.test(tx.satoshis)) {
+      throw new Error(`Invalid TRC-20 amount in transaction history: ${tx.txid}`);
+    }
+  },
+  abs(satoshis: string) {
+    const v = BigInt(satoshis);
+    return (v < 0n ? -v : v).toString();
+  },
+  sum(amounts) {
+    return amounts.reduce<bigint>((sum, a) => sum + BigInt(a), 0n).toString();
+  },
+  isDust(amount, dustThreshold) {
+    return BigInt(amount) < BigInt(dustThreshold);
+  }
+};
+
+/** A TRC-20 amount in base units, exactly; throws rather than guess. */
+const exactUnits = (x: unknown, what: string): bigint => {
+  const big = toExactBig(x);
+  if (big === undefined) throw new Error(`TRX ${what} is not an exact whole number of token units`);
+  return big;
 };
 
 /**
@@ -51,6 +81,11 @@ export class TrxChain implements IChain {
 
   supportsThresholdsig() {
     return false;
+  }
+
+  /** Token histories keep exact string amounts; native TRX amounts stay numbers. */
+  getHistoryAmounts(opts: { tokenAddress?: string }): IHistoryAmounts | undefined {
+    return opts?.tokenAddress ? TRC20_HISTORY_AMOUNTS : undefined;
   }
 
   getMissingExplorerError() {
@@ -113,7 +148,8 @@ export class TrxChain implements IChain {
 
   /**
    * Explorer balance, with the amount and fee of pending proposals locked. With opts.tokenAddress, the TRC-20
-   * balance in the token's smallest unit, with only that token's pending amounts locked (fees are TRX).
+   * balance in the token's base units, as exact decimal strings (token amounts can be far past 2^53), with
+   * only that token's pending amounts locked (fees are TRX).
    */
   getWalletBalance(server, wallet, opts, cb) {
     const bc = server._getBlockchainExplorer(wallet.chain || wallet.coin, wallet.network);
@@ -124,39 +160,51 @@ export class TrxChain implements IChain {
     if (tokenAddress) {
       wallet.tokenAddress = tokenAddress;
     }
-    const unit = tokenAddress ? 'token units' : 'sun';
     bc.getBalance(wallet, (err, bcBalance) => {
       if (err) return cb(err);
       server.getPendingTxs(tokenAddress ? { tokenAddress } : {}, (err, txps) => {
         if (err) return cb(err);
-        let balance: number, confirmed: number, locked: number;
+        let result: { [k: string]: any };
         try {
-          balance = exactSun(bcBalance?.balance, 'balance', unit);
-          confirmed = exactSun(bcBalance?.confirmed, 'confirmed balance', unit);
           // An expired proposal can no longer be broadcast. getPendingTxs still returns it (and reconciles
           // accepted ones against the chain), but it reserves nothing.
           const live = txps.filter(txp => !txp.isExpired());
-          locked = tokenAddress
-            ? exactSun(sumBig(live.filter(txp => txp.tokenAddress === tokenAddress).map(txp => txp.amount)), 'locked amount', unit)
-            : exactSun(sumBig(live.flatMap(txp => [txp.amount, txp.fee])), 'locked amount');
+          if (tokenAddress) {
+            const balance = exactUnits(bcBalance?.balance, 'balance');
+            const confirmed = exactUnits(bcBalance?.confirmed, 'confirmed balance');
+            const locked = live.filter(txp => txp.tokenAddress === tokenAddress).reduce((sum, txp) => sum + exactUnits(txp.amount ?? 0, 'locked amount'), 0n);
+            result = {
+              totalAmount: balance.toString(),
+              totalConfirmedAmount: confirmed.toString(),
+              lockedAmount: locked.toString(),
+              lockedConfirmedAmount: locked.toString(),
+              availableAmount: (balance - locked).toString(),
+              availableConfirmedAmount: (confirmed - locked).toString(),
+              byAddress: []
+            };
+          } else {
+            const balance = exactSun(bcBalance?.balance, 'balance');
+            const confirmed = exactSun(bcBalance?.confirmed, 'confirmed balance');
+            const locked = exactSun(sumBig(live.flatMap(txp => [txp.amount, txp.fee])), 'locked amount');
+            result = {
+              totalAmount: balance,
+              totalConfirmedAmount: confirmed,
+              lockedAmount: locked,
+              lockedConfirmedAmount: locked,
+              availableAmount: balance - locked,
+              availableConfirmedAmount: confirmed - locked,
+              byAddress: []
+            };
+          }
         } catch (err) {
           return cb(err);
         }
-        const result = {
-          totalAmount: balance,
-          totalConfirmedAmount: confirmed,
-          lockedAmount: locked,
-          lockedConfirmedAmount: locked,
-          availableAmount: balance - locked,
-          availableConfirmedAmount: confirmed - locked,
-          byAddress: []
-        };
         server.storage.fetchAddressesPage(server.walletId, { limit: 1 }, (err, addresses) => {
           if (err) return cb(err);
           if (addresses.length > 0) {
             const address = { ...addresses[0] };
             this.addressFromStorageTransform(wallet.network, address);
-            result.byAddress = [{ address: address.address, path: address.path, amount: balance }];
+            result.byAddress = [{ address: address.address, path: address.path, amount: result.totalAmount }];
           }
           return cb(null, result);
         });

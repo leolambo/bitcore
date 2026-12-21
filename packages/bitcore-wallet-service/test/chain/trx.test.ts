@@ -141,33 +141,53 @@ describe('Chain TRX', function() {
         pending({ tokenAddress: TOKEN, amount: 1500000, fee: 900000 }),
         pending({ amount: 2000000, fee: 100000 })
       ];
-      const server = serverWith({ balance: 9000000, confirmed: 9000000, unconfirmed: 0 }, txps, seen);
+      // bitcore-node gives token balances as exact strings of base units
+      const server = serverWith({ balance: '9000000', confirmed: '9000000', unconfirmed: '0' }, txps, seen);
       ChainService.getWalletBalance(server as any, { chain: 'trx', network: 'livenet' } as any, { tokenAddress: TOKEN }, (err, balance) => {
         should.not.exist(err);
         seen.wallet.tokenAddress.should.equal(TOKEN);
         seen.pendingOpts.should.deep.equal({ tokenAddress: TOKEN });
         balance.should.deep.equal({
-          totalAmount: 9000000,
-          totalConfirmedAmount: 9000000,
-          lockedAmount: 1500000,
-          lockedConfirmedAmount: 1500000,
-          availableAmount: 7500000,
-          availableConfirmedAmount: 7500000,
-          byAddress: [{ address: TRX_ADDRESS_0_0, path: undefined, amount: 9000000 }]
+          totalAmount: '9000000',
+          totalConfirmedAmount: '9000000',
+          lockedAmount: '1500000',
+          lockedConfirmedAmount: '1500000',
+          availableAmount: '7500000',
+          availableConfirmedAmount: '7500000',
+          byAddress: [{ address: TRX_ADDRESS_0_0, path: undefined, amount: '9000000' }]
         });
         done();
       });
     });
 
-    it('refuses a token balance a number cannot hold exactly, in the token\'s own units', function(done) {
-      const server = serverWith({ balance: 2 ** 53, confirmed: 2 ** 53, unconfirmed: 0 }, [], {});
-      ChainService.getWalletBalance(server as any, { chain: 'trx', network: 'livenet' } as any, { tokenAddress: TOKEN }, err => {
-        should.exist(err);
-        err.message.should.match(/not an exact whole number/);
-        err.message.should.not.match(/sun/);
+    it('keeps token amounts past 2^53 exact, as strings of base units', function(done) {
+      const total = 2n ** 70n + 5n;
+      const txps = [pending({ tokenAddress: TOKEN, amount: '9007199254740993' }), pending({ tokenAddress: TOKEN, amount: 2 })];
+      const server = serverWith({ balance: total.toString(), confirmed: (total - 1n).toString(), unconfirmed: '1' }, txps, {});
+      ChainService.getWalletBalance(server as any, { chain: 'trx', network: 'livenet' } as any, { tokenAddress: TOKEN }, (err, balance) => {
+        should.not.exist(err);
+        const locked = 9007199254740995n;
+        balance.should.deep.include({
+          totalAmount: total.toString(),
+          totalConfirmedAmount: (total - 1n).toString(),
+          lockedAmount: locked.toString(),
+          availableAmount: (total - locked).toString(),
+          availableConfirmedAmount: (total - 1n - locked).toString()
+        });
         done();
       });
     });
+
+    for (const bad of ['1.5', 1.5, 'abc', '', undefined, 2 ** 53]) {
+      it(`refuses a token balance of ${JSON.stringify(bad)} rather than guess, in the token's own units`, function(done) {
+        const server = serverWith({ balance: bad, confirmed: '1', unconfirmed: '0' }, [], {});
+        ChainService.getWalletBalance(server as any, { chain: 'trx', network: 'livenet' } as any, { tokenAddress: TOKEN }, err => {
+          should.exist(err);
+          err.message.should.match(/not an exact whole number of token units/);
+          done();
+        });
+      });
+    }
 
     it('leaves the native balance as it was: every pending amount and fee locked', function(done) {
       const seen: any = {};
