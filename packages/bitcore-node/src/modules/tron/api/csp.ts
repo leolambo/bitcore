@@ -6,7 +6,7 @@ import { ExternalApiStream, MergedStream } from '../../../providers/chain-state/
 import { InternalStateProvider } from '../../../providers/chain-state/internal/internal';
 import { Config } from '../../../services/config';
 import { TransformWithEventPipe } from '../../../utils/streamWithEventPipe';
-import { TrxTokenWalletTransactionsStream, TrxWalletTransactionsStream, exactAmount } from './history';
+import { TrxTokenWalletTransactionsStream, TrxWalletTransactionsStream } from './history';
 import type { IBlock } from '../../../types/Block';
 import type { ChainNetwork } from '../../../types/ChainNetwork';
 import type { ITRXNetworkConfig } from '../../../types/Config';
@@ -103,7 +103,8 @@ export class TRXStateProvider extends InternalStateProvider implements IChainSta
                 tokenAddress: r.tokenAddress,
                 from: t.from,
                 to: t.to,
-                value: exactAmount(BigInt(t.value)),
+                // Exact base units, as a decimal string
+                value: t.value,
                 fee: r.fee,
                 confirmations: tip.height - r.blockHeight + 1
               });
@@ -234,7 +235,10 @@ export class TRXStateProvider extends InternalStateProvider implements IChainSta
     };
   }
 
-  /** Balance in sun, or with tokenAddress, in the token's smallest unit (balanceOf). */
+  /**
+   * Balance in sun (numbers), or with tokenAddress, in the token's base units (balanceOf) as exact decimal
+   * strings: token amounts can be far past 2^53.
+   */
   async getBalanceForAddress(params: GetBalanceForAddressParams) {
     const { network, address, args } = params;
     if (args?.time) {
@@ -242,8 +246,8 @@ export class TRXStateProvider extends InternalStateProvider implements IChainSta
     }
     const tokenAddress = tokenAddressOf(args || {}, network);
     if (tokenAddress) {
-      const tokenBalance = exactAmount(await this.getRpc(network).getTokenBalance({ address, tokenAddress }), 'balance');
-      return { confirmed: tokenBalance, unconfirmed: 0, balance: tokenBalance };
+      const tokenBalance = (await this.getRpc(network).getTokenBalance({ address, tokenAddress })).toString();
+      return { confirmed: tokenBalance, unconfirmed: '0', balance: tokenBalance };
     }
     const balance = await this.getRpc(network).getBalance({ address });
     return { confirmed: balance, unconfirmed: 0, balance };
@@ -261,8 +265,8 @@ export class TRXStateProvider extends InternalStateProvider implements IChainSta
       total += BigInt((await this.getBalanceForAddress({ chain: this.chain, network, address, args: tokenAddress ? { tokenAddress } : {} })).balance);
     }
     if (tokenAddress) {
-      const tokenBalance = exactAmount(total, 'wallet balance');
-      return { confirmed: tokenBalance, unconfirmed: 0, balance: tokenBalance };
+      const tokenBalance = total.toString();
+      return { confirmed: tokenBalance, unconfirmed: '0', balance: tokenBalance };
     }
     if (total > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new Error('TRX wallet balance is not an exact whole number of sun');
