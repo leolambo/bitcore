@@ -1,5 +1,5 @@
 import { CryptoRpc } from '@bitpay-labs/crypto-rpc';
-import { Validation } from '@bitpay-labs/crypto-wallet-core';
+import { Utils, Validation } from '@bitpay-labs/crypto-wallet-core';
 import { AdapterError, AdapterErrorCode, AllProvidersUnavailableError } from '../../../providers/chain-state/external/adapters/errors';
 import { TronGridAdapter, TrxTokenReceiptLookup, TrxTokenTransferRecord } from '../../../providers/chain-state/external/adapters/trongrid';
 import { ExternalApiStream, MergedStream } from '../../../providers/chain-state/external/streams/apiStream';
@@ -280,6 +280,24 @@ export class TRXStateProvider extends InternalStateProvider implements IChainSta
     return this.getRpc(network).getTokenInfo({ tokenAddress: tokenAddressOf({ tokenAddress }, network)! });
   }
 
+  /**
+   * What an Energy quote for a TRC-20 transfer needs, all read-only: the Energy a simulated transfer uses now
+   * (and the Dynamic Energy Model's part of it), the sender's staked Energy left, and the Energy price and
+   * largest fee limit. amount is exact base units, as a decimal string. A simulation that would revert is an
+   * error, never a quote.
+   */
+  async getTokenTransferEnergy(params: TokenTransferEnergyParams) {
+    checkTokenTransferEnergyParams(params);
+    const { network, tokenAddress, from, to, amount } = params;
+    const rpc = this.getRpc(network);
+    const [estimate, energy, prices] = await Promise.all([
+      rpc.estimateTokenTransfer({ from, tokenAddress, to, amount }),
+      rpc.getAccountEnergy({ address: from }),
+      rpc.getEnergyParameters()
+    ]);
+    return { ...estimate, ...energy, ...prices };
+  }
+
   /** Reads a TRC-20 transaction's receipt from the node; a failure is the provider's, so history is not served. */
   private receiptLookup(network: string, tokenAddress: string): TrxTokenReceiptLookup {
     return async txid => {
@@ -305,6 +323,28 @@ export class TRXStateProvider extends InternalStateProvider implements IChainSta
     }
     const { activated } = await rpc.getAccountInfo({ address: to });
     return { ...resources, recipientActivated: activated };
+  }
+}
+
+export interface TokenTransferEnergyParams {
+  network: string;
+  tokenAddress: string;
+  from: string;
+  to: string;
+  /** Exact base units, a decimal string */
+  amount: string;
+}
+
+/** Refuses (400) a token transfer quote request that is not well formed, before any provider call. */
+export function checkTokenTransferEnergyParams(params: TokenTransferEnergyParams) {
+  const { network, from, to, amount } = params;
+  tokenAddressOf({ tokenAddress: params.tokenAddress }, network);
+  if (!Validation.validateAddress('TRX', network, from) || !Validation.validateAddress('TRX', network, to)) {
+    throw new AdapterError('TRX', AdapterErrorCode.INVALID_REQUEST, 'invalid address');
+  }
+  // A query string, so only the decimal form CWC reads exactly
+  if (typeof amount !== 'string' || Utils.Trx.parseTokenAmount(amount) === undefined) {
+    throw new AdapterError('TRX', AdapterErrorCode.INVALID_REQUEST, 'invalid amount: a positive whole number of base units');
   }
 }
 
