@@ -194,6 +194,32 @@ describe('TRX module', function() {
         expect(validate.calledWith('TRX', 'regtest', TOKEN)).to.equal(true);
       });
 
+      it('gathers the Energy quote inputs for a token transfer: simulation, staked Energy and prices', async function() {
+        rpc.estimateTokenTransfer.resolves({ energyUsed: 64285, energyPenalty: 50000 });
+        rpc.getAccountEnergy.resolves({ stakedEnergyRemaining: 1000 });
+        rpc.getEnergyParameters.resolves({ energyFee: 100, maxFeeLimit: 15000000000 });
+        const big = (2n ** 80n).toString();
+        expect(await csp.getTokenTransferEnergy({ network: 'regtest', tokenAddress: TOKEN, from: ADDRESS, to: OTHER, amount: big }))
+          .to.deep.equal({ energyUsed: 64285, energyPenalty: 50000, stakedEnergyRemaining: 1000, energyFee: 100, maxFeeLimit: 15000000000 });
+        expect(rpc.estimateTokenTransfer.firstCall.args[0]).to.deep.equal({ from: ADDRESS, tokenAddress: TOKEN, to: OTHER, amount: big });
+        expect(rpc.getAccountEnergy.firstCall.args[0]).to.deep.equal({ address: ADDRESS });
+      });
+
+      it('passes on a refused simulation rather than quoting it', async function() {
+        rpc.estimateTokenTransfer.rejects(new Error('TRX token call transfer(address,uint256) reverted'));
+        rpc.getAccountEnergy.resolves({ stakedEnergyRemaining: 0 });
+        rpc.getEnergyParameters.resolves({ energyFee: 100, maxFeeLimit: 1 });
+        await expectReject(csp.getTokenTransferEnergy({ network: 'regtest', tokenAddress: TOKEN, from: ADDRESS, to: OTHER, amount: '1' }), /reverted/);
+      });
+
+      it('refuses invalid inputs as bad requests, without asking the node', async function() {
+        const ok = { network: 'regtest', tokenAddress: TOKEN, from: ADDRESS, to: OTHER, amount: '1' };
+        for (const bad of [{ tokenAddress: 'Tnope' }, { from: 'Tnope' }, { to: '41' + 'ab'.repeat(20) }, { amount: '0' }, { amount: '01' }, { amount: '1.5' }, { amount: (2n ** 256n).toString() }, { amount: 5 }]) {
+          await expectReject(csp.getTokenTransferEnergy({ ...ok, ...bad } as any), /invalid/);
+        }
+        expect(rpc.estimateTokenTransfer.called || rpc.getAccountEnergy.called || rpc.getEnergyParameters.called).to.equal(false);
+      });
+
       it('returns the token\'s name, symbol and decimals', async function() {
         rpc.getTokenInfo.resolves({ name: 'Tether USD', symbol: 'USDT', decimals: 6 });
         expect(await csp.getTokenInfo({ network: 'regtest', tokenAddress: TOKEN })).to.deep.equal({ name: 'Tether USD', symbol: 'USDT', decimals: 6 });
@@ -264,6 +290,29 @@ describe('TRX module', function() {
       await request.get('/api/TRX/regtest/token/Tnope').expect(400);
       await request.get(`/api/TRX/regtest/token/41${'ab'.repeat(20)}`).expect(400);
       await request.get(`/api/TRX/regtest/token/${TOKEN.slice(0, -1)}g`).expect(400);
+      expect(stub.calledOnce).to.equal(true);
+    });
+
+    it('serves the Energy quote inputs for a token transfer, and refuses bad input before asking the node', async function() {
+      const TOKEN = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf';
+      const body = { energyUsed: 64285, energyPenalty: 0, stakedEnergyRemaining: 0, energyFee: 100, maxFeeLimit: 15000000000 };
+      const stub = sandbox.stub(csp, 'getTokenTransferEnergy').resolves(body);
+      const big = (2n ** 80n).toString();
+      const res = await request.get(`/api/TRX/regtest/token/${TOKEN}/transferenergy/${ADDRESS}?to=${OTHER}&amount=${big}`).expect(200);
+      expect(res.body).to.deep.equal(body);
+      expect(stub.firstCall.args[0]).to.deep.equal({ network: 'regtest', tokenAddress: TOKEN, from: ADDRESS, to: OTHER, amount: big });
+      for (const bad of [
+        `/api/TRX/regtest/token/Tnope/transferenergy/${ADDRESS}?to=${OTHER}&amount=1`,
+        `/api/TRX/regtest/token/${TOKEN}/transferenergy/Tnope?to=${OTHER}&amount=1`,
+        `/api/TRX/regtest/token/${TOKEN}/transferenergy/${ADDRESS}?amount=1`,
+        `/api/TRX/regtest/token/${TOKEN}/transferenergy/${ADDRESS}?to=${OTHER}`,
+        `/api/TRX/regtest/token/${TOKEN}/transferenergy/${ADDRESS}?to=${OTHER}&amount=0`,
+        `/api/TRX/regtest/token/${TOKEN}/transferenergy/${ADDRESS}?to=${OTHER}&amount=1e6`,
+        `/api/TRX/regtest/token/${TOKEN}/transferenergy/${ADDRESS}?to=${OTHER}&amount=1&amount=2`,
+        `/api/TRX/regtest/token/${TOKEN}/transferenergy/${ADDRESS}?to[]=${OTHER}&amount=1`
+      ]) {
+        await request.get(bad).expect(400);
+      }
       expect(stub.calledOnce).to.equal(true);
     });
 

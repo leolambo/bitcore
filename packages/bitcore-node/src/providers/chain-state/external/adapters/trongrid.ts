@@ -1,4 +1,4 @@
-import { TronWeb, Validation } from '@bitpay-labs/crypto-wallet-core';
+import { TronWeb, Utils, Validation } from '@bitpay-labs/crypto-wallet-core';
 import axios from 'axios';
 import config from '../../../../config';
 import { ExternalApiStream } from '../streams/apiStream';
@@ -118,7 +118,9 @@ const upstream = (detail: string) => new AdapterError(NAME, AdapterErrorCode.UPS
 const isWhole = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const optionalNumber = (x: unknown) => (x === undefined || x === null || x === '' ? undefined : Number(x));
 
-const isTxid = (x: unknown): x is string => typeof x === 'string' && /^[0-9a-fA-F]{64}$/.test(x);
+// A transaction id: 32 bytes of hex
+const TXID_HEX = /^[0-9a-fA-F]{64}$/;
+const isTxid = (x: unknown): x is string => typeof x === 'string' && TXID_HEX.test(x);
 
 /**
  * A TronGrid address as Base58. TronWeb.isAddress takes exactly two forms, both checked: Base58 (starts with T)
@@ -265,7 +267,10 @@ export class TronGridTransferStream extends ExternalApiStream {
   }
 }
 
-const MAX_UINT256 = 2n ** 256n - 1n;
+// A receipt result is a java-tron code (e.g. REVERT); anything else is not repeated
+const RECEIPT_RESULT_CODE = /^[A-Z_]{1,64}$/;
+const receiptResultCode = (result: unknown): string =>
+  (typeof result === 'string' && RECEIPT_RESULT_CODE.test(result) ? result : 'UNKNOWN');
 
 /** A TronGrid TRC-20 Transfer item, checked; null for other event types (approvals). */
 function toTokenEvent(item: any, tokenAddress: string) {
@@ -278,8 +283,9 @@ function toTokenEvent(item: any, tokenAddress: string) {
   if (item.token_info?.address !== tokenAddress) throw upstream(`TRC-20 item ${txid} is for another contract`);
   if (!isWhole(item.block_timestamp)) throw upstream(`TRC-20 item ${txid} without a valid block_timestamp`);
   // An exact uint256 in decimal, as TronGrid documents it; never a JSON number, which may already be rounded
+  // A Transfer event may move 0; anything else must be a positive uint256 (CWC's exact TRC-20 amount)
   const value = item.value;
-  if (typeof value !== 'string' || !/^(0|[1-9][0-9]{0,77})$/.test(value) || BigInt(value) > MAX_UINT256) {
+  if (typeof value !== 'string' || (value !== '0' && Utils.Trx.parseTokenAmount(value) === undefined)) {
     throw upstream(`TRC-20 item ${txid} without a valid value`);
   }
   return {
@@ -315,8 +321,7 @@ export class TronGridTokenTransferStream extends TronGridTransferStream {
     }
     if (!receipt) throw upstream(`confirmed TRC-20 transaction ${txid} is not in a block at the node`);
     if (receipt.result !== 'SUCCESS') {
-      const result = typeof receipt.result === 'string' && /^[A-Z_]{1,64}$/.test(receipt.result) ? receipt.result : 'UNKNOWN';
-      throw upstream(`TRC-20 transaction ${txid} has receipt result ${result}`);
+      throw upstream(`TRC-20 transaction ${txid} has receipt result ${receiptResultCode(receipt.result)}`);
     }
     return receipt;
   }

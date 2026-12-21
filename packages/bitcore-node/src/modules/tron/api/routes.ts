@@ -1,9 +1,10 @@
 import { Validation } from '@bitpay-labs/crypto-wallet-core';
 import { Response, Router } from 'express';
 import logger from '../../../logger';
-import { TRXStateProvider } from './csp';
+import { AdapterError, AdapterErrorCode } from '../../../providers/chain-state/external/adapters/errors';
+import { TRXStateProvider, checkTokenTransferEnergyParams } from './csp';
 
-/** TRX-only endpoints: what wallets need to quote fees, and TRC-20 token info. */
+/** TRX-only endpoints: what wallets need to quote fees (TRX and TRC-20), and TRC-20 token info. */
 export class TRXRouter {
   private router = Router();
 
@@ -32,6 +33,21 @@ export class TRXRouter {
       }
       return this.respond(res, () => this.csp.getTokenInfo({ network, tokenAddress }));
     });
+
+    // What an Energy quote for sending `amount` (exact base units) of the token from :from to `to` needs
+    this.router.get(`/api/${this.chain}/:network/token/:tokenAddress/transferenergy/:from`, async (req, res) => {
+      const params = {
+        network: req.params.network.toLowerCase(),
+        tokenAddress: req.params.tokenAddress,
+        from: req.params.from,
+        to: req.query.to as string,
+        amount: req.query.amount as string
+      };
+      return this.respond(res, async () => {
+        checkTokenTransferEnergyParams(params);
+        return this.csp.getTokenTransferEnergy(params);
+      });
+    });
   }
 
   getRouter() {
@@ -42,6 +58,10 @@ export class TRXRouter {
     try {
       return res.json(await fn());
     } catch (err: any) {
+      // The state provider's own input checks, made before any node call
+      if (err instanceof AdapterError && err.code === AdapterErrorCode.INVALID_REQUEST) {
+        return res.status(400).send(err.message);
+      }
       logger.error('TRX route error: %o', err.stack || err.message || err);
       return res.status(500).send(err.message || 'TRX request failed');
     }
