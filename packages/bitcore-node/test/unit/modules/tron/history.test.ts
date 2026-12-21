@@ -1,5 +1,5 @@
 import { Readable } from 'stream';
-import { TrxRpc } from '@bitpay-labs/crypto-rpc/lib/trx/TrxRpc';
+import { TrxRpc, TrxRpcError } from '@bitpay-labs/crypto-rpc/lib/trx/TrxRpc';
 import { expect } from 'chai';
 import express from 'express';
 import { createServer } from 'http';
@@ -8,7 +8,7 @@ import sinon from 'sinon';
 import supertest from 'supertest';
 import { TRXStateProvider } from '../../../../src/modules/tron/api/csp';
 import { AdapterError, AdapterErrorCode, AllProvidersUnavailableError } from '../../../../src/providers/chain-state/external/adapters/errors';
-import { TronGridAdapter, TrxTokenTransferRecord, TrxTransfer } from '../../../../src/providers/chain-state/external/adapters/trongrid';
+import { TransientReceiptError, TronGridAdapter, TrxTokenTransferRecord, TrxTransfer } from '../../../../src/providers/chain-state/external/adapters/trongrid';
 import { respondWithError, streamJsonArray } from '../../../../src/routes/apiUtils';
 import { Config } from '../../../../src/services/config';
 
@@ -175,12 +175,48 @@ describe('TRX history', function() {
         getTokenTransfers.resolves(receipt);
         expect(await lookup(txid(1))).to.equal(receipt);
         expect(getTokenTransfers.firstCall.args[0]).to.deep.equal({ txid: txid(1), tokenAddress: TOKEN });
-        getTokenTransfers.rejects(new Error('TRX node gettransactioninfobyid failed: HTTP 429'));
+        getTokenTransfers.rejects(new Error('TRX node returned a malformed Transfer event'));
         await expectReject(lookup(txid(1)), err => {
           expect(err).to.be.instanceOf(AdapterError);
           expect(err.code).to.equal(AdapterErrorCode.UPSTREAM);
-          expect(err.message).to.match(/HTTP 429/);
+          expect(err.message).to.match(/malformed/);
         });
+      });
+
+      it('classifies a failed receipt lookup by the node\'s status, and marks only the failures that may pass for a retry', async function() {
+        const getTokenTransfers = sinon.stub();
+        sandbox.stub(csp, 'getRpc').returns({ getTokenTransfers } as unknown as TrxRpc);
+        tokenStreams[WALLET] = source([]);
+        tokenStreams[WALLET2] = source([]);
+        await collect(await history());
+        const lookup = streamTokenTransfers.firstCall.args[1];
+        const path = 'TRX node gettransactioninfobyid failed';
+        // As TrxRpc reports them: a status, a network code, or neither
+        const cases: Array<[Error, AdapterErrorCode, boolean]> = [
+          [new TrxRpcError(`${path}: HTTP 401`, { status: 401 }), AdapterErrorCode.AUTH, false],
+          [new TrxRpcError(`${path}: HTTP 403`, { status: 403 }), AdapterErrorCode.AUTH, false],
+          [new TrxRpcError(`${path}: HTTP 429`, { status: 429 }), AdapterErrorCode.RATE_LIMIT, true],
+          [new TrxRpcError(`${path}: HTTP 500`, { status: 500 }), AdapterErrorCode.UPSTREAM, true],
+          [new TrxRpcError(`${path}: HTTP 503`, { status: 503 }), AdapterErrorCode.UPSTREAM, true],
+          [new TrxRpcError(`${path}: timed out`, { code: 'ETIMEDOUT' }), AdapterErrorCode.TIMEOUT, true],
+          [new TrxRpcError(`${path}: timed out`, { code: 'ECONNABORTED' }), AdapterErrorCode.TIMEOUT, true],
+          [new TrxRpcError(`${path}: request failed (ECONNRESET)`, { code: 'ECONNRESET' }), AdapterErrorCode.UPSTREAM, true],
+          [new TrxRpcError(`${path}: request failed (ECONNREFUSED)`, { code: 'ECONNREFUSED' }), AdapterErrorCode.UPSTREAM, true],
+          [new TrxRpcError(`${path}: HTTP 400`, { status: 400 }), AdapterErrorCode.UPSTREAM, false],
+          [new TrxRpcError(`${path}: HTTP 404`, { status: 404 }), AdapterErrorCode.UPSTREAM, false],
+          [new TrxRpcError(`${path}: error response`), AdapterErrorCode.UPSTREAM, false],
+          [new Error('TRX node answered for a different transaction'), AdapterErrorCode.UPSTREAM, false]
+        ];
+        for (const [thrown, code, transient] of cases) {
+          getTokenTransfers.rejects(thrown);
+          await expectReject(lookup(txid(1)), err => {
+            expect(err, thrown.message).to.be.instanceOf(AdapterError);
+            expect(err.code, thrown.message).to.equal(code);
+            expect(err instanceof TransientReceiptError, thrown.message).to.equal(transient);
+            // TrxRpc's own words, never the node's
+            expect(err.message).to.include(thrown.message);
+          });
+        }
       });
 
       it('writes amounts as exact strings of base units, past 2^53 and up to uint256, with the TRX fee a number', async function() {

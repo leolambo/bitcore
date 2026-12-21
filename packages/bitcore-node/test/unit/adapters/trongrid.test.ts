@@ -4,7 +4,7 @@ import { expect } from 'chai';
 import sinon from 'sinon';
 import config from '../../../src/config';
 import { AdapterError, AdapterErrorCode } from '../../../src/providers/chain-state/external/adapters/errors';
-import { TronGridAdapter, TrxTokenReceipt, TrxTokenTransferRecord, TrxTransfer } from '../../../src/providers/chain-state/external/adapters/trongrid';
+import { TransientReceiptError, TronGridAdapter, TronGridTokenTransferStream, TrxTokenReceipt, TrxTokenTransferRecord, TrxTransfer } from '../../../src/providers/chain-state/external/adapters/trongrid';
 
 // Synthetic transactions in TronGrid's v1 shape (GET /v1/accounts/{address}/transactions). Addresses are public
 // test-vector addresses; no value here comes from a live chain.
@@ -153,6 +153,22 @@ describe('TronGrid adapter', function() {
     it('leaves out everything that is not a native transfer', async function() {
       respond = pages(page([transfer(1, { type: 'TransferAssetContract' }), transfer(2, { type: 'TriggerSmartContract' }), transfer(3)]));
       expect((await read()).map(t => t.txid)).to.deep.equal([txid(3)]);
+    });
+
+    it('ignores the internal transactions nested in a transaction, as TronGrid documents them', async function() {
+      // A contract call that sent TRX to the wallet from inside the contract: not a TransferContract
+      const call = transfer(1, { type: 'TriggerSmartContract' });
+      call.internal_transactions = [{
+        internal_tx_id: txid(99), from_address: hex(OTHER), to_address: hex(WALLET), data: { call_value: { _: 5_000_000 } }
+      }] as any;
+      respond = pages(page([call, transfer(2)]));
+      expect((await read()).map(t => t.txid)).to.deep.equal([txid(2)]);
+    });
+
+    it('reads on past a page with no native transfer, rather than wait forever', async function() {
+      respond = pages(page([transfer(1, { type: 'TriggerSmartContract' })], 'fp-1'), page([transfer(2)]));
+      expect((await read()).map(t => t.txid)).to.deep.equal([txid(2)]);
+      expect(requests).to.have.length(2);
     });
 
     it('follows the fingerprint across pages and drops repeats', async function() {
@@ -317,9 +333,17 @@ describe('TronGrid adapter', function() {
       throw new Error('expected the stream to fail');
     };
 
+    // The default waits between receipt lookups; every test here retries without them
+    let delays: number[];
     beforeEach(function() {
       receipts = {};
       receiptCalls = [];
+      delays = TronGridTokenTransferStream.RECEIPT_RETRY_DELAYS_MS;
+      TronGridTokenTransferStream.RECEIPT_RETRY_DELAYS_MS = [0, 0];
+    });
+
+    afterEach(function() {
+      TronGridTokenTransferStream.RECEIPT_RETRY_DELAYS_MS = delays;
     });
 
     it('asks TronGrid for confirmed transfers of that one contract, newest first', async function() {
@@ -362,6 +386,26 @@ describe('TronGrid adapter', function() {
       expect((await readTokens({ startBlock: 997, endBlock: 998 })).map(r => r.txid)).to.deep.equal([txid(2), txid(3)]);
       expect(receiptCalls).to.deep.equal([txid(1), txid(2), txid(3), txid(4)]);
       expect((await readTokens({ limit: 1 })).map(r => r.txid)).to.deep.equal([txid(1)]);
+    });
+
+    it('asks for one page at a time while a page waits on its receipts, so no page is read twice or cut short', async function() {
+      const many = Array.from({ length: 40 }, (_, n) => n + 1);
+      respond = pages(page(many.slice(0, 20).map(n => item(n)), 'fp-1'), page(many.slice(20).map(n => item(n))));
+      const slow = async (id: string) => {
+        receiptCalls.push(id);
+        // A node answers later than TronGrid's next page would
+        await new Promise(resolve => setTimeout(resolve, 2));
+        return receipt(many.find(n => txid(n) === id)!);
+      };
+      const out = await new Promise<TrxTokenTransferRecord[]>((resolve, reject) => {
+        const got: TrxTokenTransferRecord[] = [];
+        adapter().streamTokenTransfers({ chain: 'TRX', network: 'nile', address: WALLET, tokenAddress: TOKEN, args: {} }, slow)
+          .on('data', d => got.push(d))
+          .on('error', reject)
+          .on('end', () => resolve(got));
+      });
+      expect(out.map(r => r.txid)).to.deep.equal(many.map(txid));
+      expect(requests.map(r => r.url.searchParams.get('fingerprint'))).to.deep.equal([null, 'fp-1']);
     });
 
     it('follows the fingerprint across pages', async function() {
@@ -424,6 +468,104 @@ describe('TronGrid adapter', function() {
         expect(err.message).to.match(message);
       });
     }
+
+    describe('receipt lookups', function() {
+      // The lookup's answers for txid(1), in order; an Error is thrown
+      const answers = (...xs: Array<TrxTokenReceipt | null | Error>) => {
+        let i = 0;
+        return async (id: string) => {
+          receiptCalls.push(id);
+          const x = xs[Math.min(i++, xs.length - 1)];
+          if (x instanceof Error) throw x;
+          return x;
+        };
+      };
+      const readWith = (lookup: (id: string) => Promise<TrxTokenReceipt | null>) => new Promise<TrxTokenTransferRecord[]>((resolve, reject) => {
+        const out: TrxTokenTransferRecord[] = [];
+        adapter().streamTokenTransfers({ chain: 'TRX', network: 'nile', address: WALLET, tokenAddress: TOKEN, args: {} }, lookup)
+          .on('data', d => out.push(d))
+          .on('error', reject)
+          .on('end', () => resolve(out));
+      });
+      const readWithError = async (lookup: (id: string) => Promise<TrxTokenReceipt | null>) => {
+        try {
+          await readWith(lookup);
+        } catch (err) {
+          return err as AdapterError;
+        }
+        throw new Error('expected the stream to fail');
+      };
+
+      beforeEach(function() {
+        // Every walk, the same page
+        respond = (_i, _u, res) => send(res, 200, page([item(1)]));
+      });
+
+      it('waits a little between at most three lookups by default', function() {
+        expect(delays).to.have.length(2);
+        expect(delays.every(d => d > 0 && d <= 2000)).to.equal(true);
+      });
+
+      // The receipt lookup marks the failures that may pass (bitcore-node's TRX module does, from TrxRpc's status)
+      const passing = (code: AdapterErrorCode) => new TransientReceiptError('TRX node', code, 'receipt lookup failed');
+      for (const [name, transient] of [
+        ['a server error', passing(AdapterErrorCode.UPSTREAM)],
+        ['a timeout', passing(AdapterErrorCode.TIMEOUT)],
+        ['throttling', passing(AdapterErrorCode.RATE_LIMIT)],
+        ['a node that has not reached the block yet', null]
+      ] as Array<[string, AdapterError | null]>) {
+        it(`retries after ${name}`, async function() {
+          const out = await readWith(answers(transient, receipt(1)));
+          expect(out.map(r => r.txid)).to.deep.equal([txid(1)]);
+          expect(receiptCalls).to.deep.equal([txid(1), txid(1)]);
+        });
+      }
+
+      it('gives up after three lookups, with the history failed rather than shortened', async function() {
+        const err = await readWithError(answers(passing(AdapterErrorCode.UPSTREAM)));
+        expect(err.code).to.equal(AdapterErrorCode.UPSTREAM);
+        expect(receiptCalls).to.have.length(3);
+      });
+
+      it('fails at once on a failure not marked as passing: a malformed answer, or a lookup that is not an AdapterError', async function() {
+        expect((await readWithError(answers(new AdapterError('TRX node', AdapterErrorCode.UPSTREAM, 'malformed'), receipt(1)))).code).to.equal(AdapterErrorCode.UPSTREAM);
+        expect(receiptCalls).to.have.length(1);
+        receiptCalls = [];
+        expect((await readWithError(answers(new Error('boom'), receipt(1)))).code).to.equal(AdapterErrorCode.UPSTREAM);
+        expect(receiptCalls).to.have.length(1);
+      });
+
+      it('fails at once on an authentication failure', async function() {
+        const err = await readWithError(answers(new AdapterError('TRX node', AdapterErrorCode.AUTH), receipt(1)));
+        expect(err.code).to.equal(AdapterErrorCode.AUTH);
+        expect(receiptCalls).to.have.length(1);
+      });
+
+      it('never retries a receipt that was read: a reverted one or one that does not match TronGrid', async function() {
+        expect((await readWithError(answers(receipt(1, [{}], { result: 'REVERT' }), receipt(1)))).message).to.match(/REVERT/);
+        expect(receiptCalls).to.have.length(1);
+        receiptCalls = [];
+        expect((await readWithError(answers(receipt(1, [{ value: '999' }]), receipt(1)))).message).to.match(/receipt/);
+        expect(receiptCalls).to.have.length(1);
+      });
+
+      it('retries within a budget for the whole walk, so a busy wallet cannot multiply its lookups', async function() {
+        const many = Array.from({ length: 20 }, (_, n) => n + 1);
+        respond = pages(page(many.map(n => item(n))));
+        const failedOnce = new Set<string>();
+        const err = await readWithError(async id => {
+          receiptCalls.push(id);
+          if (!failedOnce.has(id)) {
+            failedOnce.add(id);
+            throw passing(AdapterErrorCode.UPSTREAM);
+          }
+          return receipt(many.find(n => txid(n) === id)!);
+        });
+        expect(err.code).to.equal(AdapterErrorCode.UPSTREAM);
+        const retries = receiptCalls.length - new Set(receiptCalls).size;
+        expect(retries).to.equal(TronGridTokenTransferStream.RECEIPT_RETRY_BUDGET);
+      });
+    });
 
     it('fails when the receipt lookup fails, with an error from the lookup', async function() {
       respond = pages(page([item(1)]));
