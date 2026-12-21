@@ -2559,7 +2559,7 @@ export class WalletService implements IWalletService {
           return new ClientError('Argument missing in output #' + (i + 1) + '.');
         }
 
-        if (!ChainService.checkValidTxAmount(wallet.chain, output)) {
+        if (!ChainService.checkValidTxAmount(wallet.chain, output, opts)) {
           return new ClientError('Invalid amount');
         }
 

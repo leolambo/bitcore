@@ -478,7 +478,7 @@ export class Utils {
       const isToken = tokenAddress && !payProUrl && !isTokenSwap;
       const isMULTISIG = multisigContractAddress;
       const chainName = chain.toUpperCase();
-      const tokenType = chainName === 'SOL' ? 'SPL' : 'ERC20';
+      const tokenType = chainName === 'SOL' ? 'SPL' : chainName === 'TRX' ? 'TRC20' : 'ERC20';
       const _chain = isMULTISIG
         ? chainName + 'MULTISIG'
         : isToken

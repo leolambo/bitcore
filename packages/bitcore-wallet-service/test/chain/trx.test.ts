@@ -201,4 +201,74 @@ describe('Chain TRX', function() {
       });
     });
   });
+
+  // Not wired into proposals yet: the quote a TRC-20 send would use, from the bitcore-node quote inputs
+  describe('TRC-20 transfer quote', function() {
+    const trx = () => ChainService.get('trx') as any;
+    const params = { transactionFee: 1000, createAccountFee: 100000, createNewAccountFeeInSystemContract: 1000000, createNewAccountBandwidthRate: 1 };
+    const noBandwidth = { staked: 0, free: 0, shared: 0 };
+    const BYTES = 345;
+    const energy = (fields = {}) => ({ energyUsed: 64285, energyPenalty: 0, stakedEnergyRemaining: 0, energyFee: 100, maxFeeLimit: 15000000000, ...fields });
+    // 64285 Energy + 20% = 77142 (rounded up); x 100 sun
+    const FEE_LIMIT = 7714200;
+
+    it('sets the fee limit to the simulated Energy plus a margin, and burns it all without staked Energy or bandwidth', function() {
+      trx().tokenTransferQuote(params, noBandwidth, BYTES, energy()).should.deep.equal({
+        feeLimit: FEE_LIMIT,
+        fee: FEE_LIMIT + BYTES * 1000,
+        maxFee: FEE_LIMIT + BYTES * 1000
+      });
+    });
+
+    it('expects staked Energy and bandwidth to be used first; the most it can burn still counts all of both', function() {
+      // The quotas are a snapshot: by the time it lands they may be spent, so maxFee assumes none are left
+      trx().tokenTransferQuote(params, { staked: 1000, free: 0, shared: 0 }, BYTES, energy({ stakedEnergyRemaining: 70000 })).should.deep.equal({
+        feeLimit: FEE_LIMIT,
+        fee: (77142 - 70000) * 100,
+        maxFee: FEE_LIMIT + BYTES * 1000
+      });
+      trx().tokenTransferQuote(params, { staked: 0, free: 5000, shared: 5000 }, BYTES, energy({ stakedEnergyRemaining: 100000 })).should.deep.equal({
+        feeLimit: FEE_LIMIT,
+        fee: 0,
+        maxFee: FEE_LIMIT + BYTES * 1000
+      });
+    });
+
+    it('caps the fee limit at the largest the chain allows, if the Energy itself still fits', function() {
+      trx().tokenTransferQuote(params, noBandwidth, BYTES, energy({ maxFeeLimit: 7000000 })).should.deep.equal({
+        feeLimit: 7000000,
+        fee: 7000000 + BYTES * 1000,
+        maxFee: 7000000 + BYTES * 1000
+      });
+    });
+
+    it('refuses a transfer whose Energy alone exceeds the largest fee limit', function() {
+      // 64285 x 100 = 6428500 sun of Energy, more than a 6000000 sun cap
+      (() => trx().tokenTransferQuote(params, noBandwidth, BYTES, energy({ maxFeeLimit: 6000000 }))).should.throw(/largest fee limit/);
+    });
+
+    for (const [name, fields] of [
+      ['a missing energyUsed', { energyUsed: undefined }],
+      ['energyUsed as a string', { energyUsed: '64285' }],
+      ['a negative staked Energy', { stakedEnergyRemaining: -1 }],
+      ['a zero Energy price', { energyFee: 0 }],
+      ['a fractional maxFeeLimit', { maxFeeLimit: 1.5 }]
+    ] as Array<[string, object]>) {
+      it(`refuses quote inputs with ${name}`, function() {
+        let err;
+        try {
+          trx().tokenTransferQuote(params, noBandwidth, BYTES, energy(fields));
+        } catch (e) {
+          err = e;
+        }
+        should.exist(err);
+        err.code.should.equal('INVALID_ENERGY_QUOTE');
+      });
+    }
+
+    it('refuses rather than round a quote that a number cannot hold exactly', function() {
+      (() => trx().tokenTransferQuote(params, noBandwidth, BYTES, energy({ energyUsed: 2 ** 52, energyFee: 1000, maxFeeLimit: Number.MAX_SAFE_INTEGER })))
+        .should.throw(/exact|largest fee limit/);
+    });
+  });
 });

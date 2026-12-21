@@ -1,20 +1,29 @@
-import { BitcoreLib, Deriver, Transactions, Validation } from '@bitpay-labs/crypto-wallet-core';
+import { BitcoreLib, Deriver, Transactions, Utils, Validation } from '@bitpay-labs/crypto-wallet-core';
 import { IChain, IHistoryAmounts } from '../../../types/chain';
 import { Defaults } from '../../common/defaults';
 import { ClientError } from '../../errors/clienterror';
 import { Errors } from '../../errors/errordefinitions';
 
 const CHAIN = 'TRX';
+// crypto-wallet-core's codec for TRC-20 transfer(address,uint256) proposals
+const TOKEN_CHAIN = 'TRXTRC20';
+/** A proposal that transfers a TRC-20 token rather than TRX. */
+const isTokenTransfer = (txp): boolean => !!txp?.tokenAddress;
 // Bytes TRON adds to every non-shielded transaction's size when charging bandwidth.
 const RESULT_BANDWIDTH_ALLOWANCE = 64;
 // A signature field on the wire: 1 key byte + 1 length byte + 65 signature bytes.
 const SIGNATURE_FIELD_BYTES = 67;
+// Energy added to a TRC-20 transfer's simulated Energy for its fee limit: the Dynamic Energy Model's penalty is
+// set per maintenance period (6 hours on mainnet) and can rise before the transfer lands.
+const TRC20_ENERGY_MARGIN_PERCENT = 20;
 
 const isNonNegativeInteger = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const sumBig = (xs: Array<number | string | bigint | undefined>) => xs.reduce<bigint>((sum, x) => sum + BigInt(x || 0), 0n);
+// A whole number in decimal, optionally negative: no space, fraction, exponent or prefix
+const INTEGER_DIGITS = /^-?\d+$/;
 /** x as a bigint if it is a safe integer, a bigint or a digit string; undefined if it is anything else. */
 const toExactBig = (x: unknown): bigint | undefined =>
-  Number.isSafeInteger(x) ? BigInt(x as number) : typeof x === 'bigint' ? x : typeof x === 'string' && /^-?\d+$/.test(x) ? BigInt(x) : undefined;
+  Number.isSafeInteger(x) ? BigInt(x as number) : typeof x === 'bigint' ? x : typeof x === 'string' && INTEGER_DIGITS.test(x) ? BigInt(x) : undefined;
 /**
  * x (a number, bigint or digit string) as a number of sun, if a number holds it exactly (|x| <= 2^53 - 1);
  * throws otherwise rather than round.
@@ -30,7 +39,7 @@ const exactSun = (x: unknown, what: string): number => {
  */
 const TRC20_HISTORY_AMOUNTS: IHistoryAmounts = {
   check(tx) {
-    if (typeof tx.satoshis !== 'string' || !/^-?\d+$/.test(tx.satoshis)) {
+    if (typeof tx.satoshis !== 'string' || toExactBig(tx.satoshis) === undefined) {
       throw new Error(`Invalid TRC-20 amount in transaction history: ${tx.txid}`);
     }
   },
@@ -157,10 +166,9 @@ export class TrxChain implements IChain {
       return cb(this.getMissingExplorerError());
     }
     const tokenAddress = opts?.tokenAddress;
-    if (tokenAddress) {
-      wallet.tokenAddress = tokenAddress;
-    }
-    bc.getBalance(wallet, (err, bcBalance) => {
+    // Set the requested asset without changing the wallet used by later balance reads.
+    const query = { ...wallet, tokenAddress: tokenAddress || undefined };
+    bc.getBalance(query, (err, bcBalance) => {
       if (err) return cb(err);
       server.getPendingTxs(tokenAddress ? { tokenAddress } : {}, (err, txps) => {
         if (err) return cb(err);
@@ -185,7 +193,8 @@ export class TrxChain implements IChain {
           } else {
             const balance = exactSun(bcBalance?.balance, 'balance');
             const confirmed = exactSun(bcBalance?.confirmed, 'confirmed balance');
-            const locked = exactSun(sumBig(live.flatMap(txp => [txp.amount, txp.fee])), 'locked amount');
+            // A token proposal holds TRX only for its fee; its amount is held in the token's own balance
+            const locked = exactSun(sumBig(live.flatMap(txp => (isTokenTransfer(txp) ? [txp.fee] : [txp.amount, txp.fee]))), 'locked amount');
             result = {
               totalAmount: balance,
               totalConfirmedAmount: confirmed,
@@ -220,6 +229,9 @@ export class TrxChain implements IChain {
   getWalletSendMaxInfo(server, wallet, opts, cb) {
     if (Number.isFinite(opts?.feePerKb) || Number.isFinite(opts?.fee)) {
       return cb(new ClientError('TRX fees are set by the network; feePerKb and fee are not accepted'));
+    }
+    if (opts?.tokenAddress) {
+      return cb(this.notSupported('send max transfers of TRC-20 tokens'));
     }
     const to = opts?.toAddress;
     try {
@@ -278,7 +290,40 @@ export class TrxChain implements IChain {
    * The TAPOS reference and expiration that TRON signs, from the chain tip (shared height lookup).
    * expiration is anchored to the tip's block time (TRON's own rule); timestamp records creation time only.
    */
-  async getTxCreateFields(server, wallet, _opts) {
+  async getTxCreateFields(server, wallet, opts) {
+    const fields = await this.taposFields(server, wallet);
+    if (!isTokenTransfer(opts)) return fields;
+    return { ...fields, ...(await this.tokenTransferFields(server, wallet, opts, fields)) };
+  }
+
+  /**
+   * A TRC-20 transfer's signed fee limit, from an Energy quote made now, and its fee: the most it can burn
+   * (fee limit plus the whole bandwidth cost), which is what the TRX balance must cover and what it holds.
+   */
+  private async tokenTransferFields(server, wallet, opts, tapos) {
+    if (opts.sendMax) {
+      throw this.notSupported('send max transfers of TRC-20 tokens');
+    }
+    if (!Array.isArray(opts.outputs) || opts.outputs.length !== 1) {
+      throw new ClientError('TRC-20 transfers need exactly one recipient');
+    }
+    const { toAddress: to, amount } = opts.outputs[0];
+    if (!this.checkValidTxAmount({ amount }, opts)) {
+      throw new ClientError('Invalid amount');
+    }
+    const getEnergy = this.explorerMethod(server, wallet, 'getTrxTokenTransferEnergy');
+    const params = await this.chainParameters(server, wallet.chain, wallet.network);
+    const res = await this.resources(server, wallet, opts.from);
+    const quoteRequest = { tokenAddress: opts.tokenAddress, from: opts.from, to, amount: BigInt(amount).toString() };
+    const energy = await new Promise<any>((resolve, reject) => getEnergy(quoteRequest, (err, r) => (err ? reject(err) : resolve(r))));
+    // Sized with the largest fee limit allowed, whose varint is the longest, so bandwidth is never underestimated
+    const sizingFeeLimit = Number.isSafeInteger(energy?.maxFeeLimit) && energy.maxFeeLimit > 0 ? energy.maxFeeLimit : 1;
+    const bytes = this.bandwidth({ ...tapos, from: opts.from, tokenAddress: opts.tokenAddress, feeLimit: sizingFeeLimit, outputs: opts.outputs });
+    const quote = this.tokenTransferQuote(params, res, bytes, energy);
+    return { feeLimit: quote.feeLimit, fee: quote.maxFee };
+  }
+
+  private async taposFields(server, wallet) {
     // Only trust the tip from an explorer that serves TRX, and fail before any lookup otherwise
     this.explorerMethod(server, wallet, 'getTrxChainParameters');
     const tip = await new Promise<any>((resolve, reject) =>
@@ -355,12 +400,56 @@ export class TrxChain implements IChain {
   }
 
   async getFee(server, wallet, opts) {
+    if (isTokenTransfer(opts)) {
+      // Quoted with the fee limit when the proposal's fields were made (getTxCreateFields)
+      if (!Number.isSafeInteger(opts.fee) || opts.fee <= 0 || !Number.isSafeInteger(opts.feeLimit)) {
+        throw new ClientError('TRC-20 fee is quoted when the proposal is created');
+      }
+      return { fee: opts.fee };
+    }
     const to = opts.outputs?.[0]?.toAddress;
     const params = await this.chainParameters(server, wallet.chain, wallet.network);
     const res = await this.resources(server, wallet, opts.from, to);
     const fee = this.feeFor(params, res, this.bandwidth(opts), res.recipientActivated);
     opts.fee = fee;
     return { fee };
+  }
+
+  /**
+   * A conservative TRC-20 transfer quote in sun, from bitcore-node's quote inputs (V8 getTrxTokenTransferEnergy)
+   * plus the native chain parameters, resources and signed size (bytes). getTxCreateFields uses it for proposals.
+   * - feeLimit (signed into the transaction) caps all the Energy the transfer may use, staked or burned
+   *   (developers.tron.network, "FeeLimit"): the simulated Energy plus TRC20_ENERGY_MARGIN_PERCENT, since the
+   *   Dynamic Energy Model's penalty can move before it lands, times the price; at most the chain's largest fee
+   *   limit. Energy that does not fit even unmargined is refused.
+   * - fee: what it is expected to burn, Energy beyond the staked Energy plus bandwidth by the native rules (a
+   *   token transfer creates no account). maxFee: the most it can burn.
+   * The contract deployer's share of the Energy is not counted, so the quote can only be too high.
+   */
+  tokenTransferQuote(params, res, bytes: number, energy): { feeLimit: number; fee: number; maxFee: number } {
+    const e = energy || {};
+    const inputs = ['energyUsed', 'stakedEnergyRemaining', 'energyFee', 'maxFeeLimit'];
+    if (inputs.some(k => !isNonNegativeInteger(e[k])) || e.energyUsed === 0 || e.energyFee === 0 || e.maxFeeLimit === 0) {
+      throw new ClientError('INVALID_ENERGY_QUOTE', 'Incomplete TRC-20 Energy quote from provider');
+    }
+    const price = BigInt(e.energyFee);
+    const cap = BigInt(e.maxFeeLimit);
+    if (BigInt(e.energyUsed) * price > cap) {
+      throw new ClientError('TRC20_FEE_LIMIT_EXCEEDED', 'The TRC-20 transfer needs more Energy than the largest fee limit allows');
+    }
+    const needed = (BigInt(e.energyUsed) * BigInt(100 + TRC20_ENERGY_MARGIN_PERCENT) + 99n) / 100n;
+    const feeLimit = needed * price < cap ? needed * price : cap;
+    const staked = BigInt(e.stakedEnergyRemaining);
+    const burn = needed > staked ? (needed - staked) * price : 0n;
+    const energyBurn = burn < feeLimit ? burn : feeLimit;
+    const bandwidthFee = BigInt(this.feeFor(params, res, bytes, true));
+    // The quotas are a snapshot and can be spent before it lands: the most it can burn pays all its bandwidth
+    const fullBandwidthFee = BigInt(bytes) * BigInt(params.transactionFee);
+    return {
+      feeLimit: exactSun(feeLimit, 'fee limit'),
+      fee: exactSun(energyBurn + bandwidthFee, 'fee'),
+      maxFee: exactSun(feeLimit + fullBandwidthFee, 'fee')
+    };
   }
 
   checkDust() {
@@ -371,9 +460,16 @@ export class TrxChain implements IChain {
     return null;
   }
 
-  /** A whole, positive number of sun, given as a number, numeric string or bigint. */
-  checkValidTxAmount(output): boolean {
+  /**
+   * A whole, positive number of sun, given as a number, numeric string or bigint. With opts.tokenAddress, of the
+   * token's base units instead: any uint256, exactly (a safe number, a bigint or plain decimal digits).
+   */
+  checkValidTxAmount(output, opts?): boolean {
     const amount = output?.amount;
+    if (opts?.tokenAddress) {
+      // The same exact amounts the TRC-20 codec encodes
+      return Utils.Trx.parseTokenAmount(amount) !== undefined;
+    }
     if (typeof amount === 'number' && !Number.isSafeInteger(amount)) return false;
     if (!['number', 'string', 'bigint'].includes(typeof amount) || !/^\d+$/.test(String(amount))) return false;
     const value = BigInt(amount);
@@ -384,6 +480,24 @@ export class TrxChain implements IChain {
     const { outputs } = txp;
     if (!Array.isArray(outputs) || outputs.length !== 1) {
       throw new ClientError('TRX transfers need exactly one recipient');
+    }
+    if (isTokenTransfer(txp)) {
+      // BWC builds these another way (a native transfer, or a multisend or multisig call), so they could never
+      // match what it signs
+      if (txp.payProUrl || txp.isTokenSwap || txp.multiSendContractAddress || txp.multisigContractAddress) {
+        throw this.notSupported('TRC-20 payment protocol, swap, multisend or multisig transfers');
+      }
+      return Transactions.create({
+        chain: TOKEN_CHAIN,
+        from: txp.from,
+        recipients: [{ address: outputs[0].toAddress, amount: outputs[0].amount }],
+        tokenAddress: txp.tokenAddress,
+        feeLimit: txp.feeLimit,
+        refBlockBytes: txp.refBlockBytes,
+        refBlockHash: txp.refBlockHash,
+        expiration: txp.expiration,
+        timestamp: txp.timestamp
+      });
     }
     return Transactions.create({
       chain: CHAIN,
@@ -401,10 +515,12 @@ export class TrxChain implements IChain {
     const tx = {
       id: undefined as string,
       from: txp.from,
+      // The codec that built it, and so the one that reads it back to check a signature
+      chain: isTokenTransfer(txp) ? TOKEN_CHAIN : CHAIN,
       uncheckedSerialize: () => [raw],
       setSigned: (signed: string) => {
         raw = signed;
-        tx.id = Transactions.getHash({ chain: CHAIN, tx: signed });
+        tx.id = Transactions.getHash({ chain: tx.chain, tx: signed });
       },
       txid: () => tx.id,
       txids: () => (tx.id ? [tx.id] : []),
@@ -446,12 +562,41 @@ export class TrxChain implements IChain {
   }
 
   selectTxInputs(server, txp, wallet, _opts, cb) {
+    if (isTokenTransfer(txp)) {
+      return this.selectTokenTransferFunds(server, txp, wallet, cb);
+    }
     server.getBalance({ wallet }, (err, balance) => {
       if (err) return cb(err);
       const needed = txp.getTotalAmountBigInt() + BigInt(txp.fee || 0);
       if (BigInt(balance.totalAmount) < needed) return cb(Errors.INSUFFICIENT_FUNDS);
       if (BigInt(balance.availableAmount) < needed) return cb(Errors.LOCKED_FUNDS);
       return cb(this.checkTx(server, txp));
+    });
+  }
+
+  /**
+   * A TRC-20 transfer needs the token for its amount and TRX for its fee, each from its own balance, so a
+   * funded token with too little TRX is refused here, before anything is signed.
+   */
+  private selectTokenTransferFunds(server, txp, wallet, cb) {
+    server.getBalance({ wallet, tokenAddress: txp.tokenAddress }, (err, tokenBalance) => {
+      if (err) return cb(err);
+      server.getBalance({ wallet }, (err, trxBalance) => {
+        if (err) return cb(err);
+        let amount: bigint, fee: bigint, token, trx;
+        try {
+          amount = txp.getTotalAmountBigInt();
+          fee = exactUnits(txp.fee, 'fee');
+          token = { total: exactUnits(tokenBalance?.totalAmount, 'balance'), available: exactUnits(tokenBalance?.availableAmount, 'balance') };
+          trx = { total: BigInt(exactSun(trxBalance?.totalAmount, 'balance')), available: BigInt(exactSun(trxBalance?.availableAmount, 'balance')) };
+        } catch (err) {
+          return cb(err);
+        }
+        if (token.total < amount) return cb(Errors.INSUFFICIENT_FUNDS);
+        if (trx.total < fee) return cb(Errors.INSUFFICIENT_FUNDS_FOR_FEE);
+        if (token.available < amount || trx.available < fee) return cb(Errors.LOCKED_FUNDS);
+        return cb(this.checkTx(server, txp));
+      });
     });
   }
 
@@ -472,7 +617,7 @@ export class TrxChain implements IChain {
       throw new Error('Signing key does not own the TRX transfer');
     }
     const [unsigned] = tx.uncheckedSerialize();
-    tx.setSigned(Transactions.applySignature({ chain: CHAIN, tx: unsigned, signature: signatures[0] }));
+    tx.setSigned(Transactions.applySignature({ chain: tx.chain || CHAIN, tx: unsigned, signature: signatures[0] }));
   }
 
   refreshTxData(_server, txp, _opts, cb) {

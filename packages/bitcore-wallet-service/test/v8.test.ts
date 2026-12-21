@@ -411,6 +411,30 @@ describe('V8', () => {
       });
     });
 
+    it('should get the Energy quote inputs for a token transfer, with the exact amount', (done) => {
+      const TOKEN = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf';
+      const body = { energyUsed: 64285, energyPenalty: 0, stakedEnergyRemaining: 0, energyFee: 100, maxFeeLimit: 15000000000 };
+      const get = sinon.stub().resolves(JSON.stringify(body));
+      const amount = (2n ** 80n).toString();
+      makeBE(get).getTrxTokenTransferEnergy({ tokenAddress: TOKEN, from: FROM, to: TO, amount }, (err, res) => {
+        should.not.exist(err);
+        res.should.deep.equal(body);
+        get.firstCall.args[0].should.equal(`http://dummy/dummyPath/TRX/mainnet/token/${TOKEN}/transferenergy/${FROM}?to=${TO}&amount=${amount}`);
+        return done();
+      });
+    });
+
+    it('should refuse a token transfer amount that is not an exact decimal string, without a request', (done) => {
+      const get = sinon.stub().resolves('{}');
+      const be = makeBE(get);
+      be.getTrxTokenTransferEnergy({ tokenAddress: 'T', from: FROM, to: TO, amount: 1500000 as any }, (err) => {
+        should.exist(err);
+        err.message.should.match(/exact decimal string/);
+        get.called.should.equal(false);
+        return done();
+      });
+    });
+
     it('should pass on request and parse errors', (done) => {
       const get = sinon.stub();
       get.onFirstCall().rejects(new Error('HTTP 500'));
