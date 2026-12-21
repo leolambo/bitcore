@@ -63,6 +63,12 @@ const exactUnits = (x: unknown, what: string): bigint => {
 };
 
 /**
+ * What a proposal sends, exactly, from its outputs: they keep the amounts as given (token amounts as digit
+ * strings), while the proposal's own amount is a JavaScript number that rounds anything past 2^53.
+ */
+const outputsTotal = (txp): bigint => (txp.outputs || []).reduce((sum: bigint, o) => sum + exactUnits(o.amount, 'locked amount'), 0n);
+
+/**
  * TRON native single-signature transfers (TransferContract only).
  *
  * Fees and broadcasting come from the TRX explorer, which must offer getTrxChainParameters and
@@ -180,7 +186,7 @@ export class TrxChain implements IChain {
           if (tokenAddress) {
             const balance = exactUnits(bcBalance?.balance, 'balance');
             const confirmed = exactUnits(bcBalance?.confirmed, 'confirmed balance');
-            const locked = live.filter(txp => txp.tokenAddress === tokenAddress).reduce((sum, txp) => sum + exactUnits(txp.amount ?? 0, 'locked amount'), 0n);
+            const locked = live.filter(txp => txp.tokenAddress === tokenAddress).reduce((sum, txp) => sum + outputsTotal(txp), 0n);
             result = {
               totalAmount: balance.toString(),
               totalConfirmedAmount: confirmed.toString(),

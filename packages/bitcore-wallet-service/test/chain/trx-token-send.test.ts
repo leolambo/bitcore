@@ -5,6 +5,7 @@ import * as chai from 'chai';
 import 'chai/register-should';
 import sinon from 'sinon';
 import { ChainService } from '../../src/lib/chain';
+import { TxProposal } from '../../src/lib/model/txproposal';
 
 const should = chai.should();
 
@@ -189,7 +190,8 @@ describe('Chain TRX TRC-20 send', function() {
   });
 
   describe('reservations', function() {
-    const pending = (fields: object) => ({ isExpired: () => false, ...fields });
+    // As storage gives a pending proposal: its amount, and the same amount exactly in its outputs
+    const pending = ({ amount, ...fields }: any) => ({ isExpired: () => false, amount, outputs: [{ toAddress: TO, amount }], ...fields });
     const balance = (opts: any, txps: any[], walletObj: any = { ...wallet }) => new Promise<any>((resolve, reject) => {
       const seen: any[] = [];
       const server = {
@@ -218,6 +220,24 @@ describe('Chain TRX TRC-20 send', function() {
     it('should hold only that token\'s amounts in the token balance', async () => {
       const { res } = await balance({ tokenAddress: TOKEN }, [pending({ tokenAddress: TOKEN, amount: '5', fee: 8059200 }), pending({ amount: 1000000, fee: 267000 })]);
       res.should.include({ totalAmount: '9000000', lockedAmount: '5', availableAmount: '8999995' });
+    });
+
+    it('should hold exact amounts of stored proposals, past 2^53, read back as storage gives them', async () => {
+      const big = (2n ** 80n + 3n).toString();
+      const create = (fields: object) => TxProposal.create({
+        walletId: 'w1', creatorId: 'c1', chain: 'trx', coin: 'trx', network: 'livenet', walletM: 1, walletN: 1, from: FROM,
+        ...REF_FIELDS, expiration: NOW + 60000, ...fields
+      } as any);
+      const created = [
+        create({ tokenAddress: TOKEN, feeLimit: QUOTED_FEE_LIMIT, fee: 8059200, outputs: [{ toAddress: TO, amount: big }] }),
+        create({ tokenAddress: TOKEN, feeLimit: QUOTED_FEE_LIMIT, fee: 8059200, outputs: [{ toAddress: TO, amount: '7' }] }),
+        create({ fee: 267000, outputs: [{ toAddress: TO, amount: 1000000 }] })
+      ];
+      // What storage keeps and fetchPendingTxs rebuilds
+      const stored = created.map(txp => TxProposal.fromObj(JSON.parse(JSON.stringify(txp.toObject()))));
+      stored[0].outputs[0].amount.should.equal(big);
+      (await balance({ tokenAddress: TOKEN }, stored)).res.should.include({ lockedAmount: (2n ** 80n + 10n).toString() });
+      (await balance({}, stored)).res.should.include({ lockedAmount: 8059200 * 2 + 1267000 });
     });
 
     it('should not leave a token on the wallet for a later native balance read', async () => {

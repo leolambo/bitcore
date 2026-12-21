@@ -119,7 +119,8 @@ describe('Chain TRX', function() {
   describe('TRC-20 balance', function() {
     // A public mainnet contract address used only as a string; nothing is fetched
     const TOKEN = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf';
-    const pending = (fields: object) => ({ isExpired: () => false, ...fields });
+    // As storage gives a pending proposal: its amount, and the same amount exactly in its outputs
+    const pending = ({ amount, ...fields }: any) => ({ isExpired: () => false, amount, outputs: [{ toAddress: TRX_ADDRESS_0_0, amount }], ...fields });
     const serverWith = (bcBalance: any, txps: any[], seen: { wallet?: any; pendingOpts?: any }) => ({
       walletId: '1',
       _getBlockchainExplorer: () => ({
