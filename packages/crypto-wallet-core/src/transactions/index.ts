@@ -21,6 +21,7 @@ import { MATICMULTISIGTxProvider } from './matic-multisig';
 import { OPERC20TxProvider, OPTxProvider } from './op';
 import { SOLTxProvider } from './sol';
 import { SPLTxProvider } from './spl';
+import { TRC20TxProvider } from './trc20';
 import { TRXTxProvider } from './trx';
 import { XRPTxProvider } from './xrp';
 
@@ -46,6 +47,7 @@ const providers = {
   ARCERC20: new ERC20TxProvider('ARC'),
   SOL: new SOLTxProvider(),
   TRX: new TRXTxProvider(),
+  TRXTRC20: new TRC20TxProvider(),
   SOLSPL: new SPLTxProvider(),
 };
 

@@ -21,3 +21,15 @@ export const ANY_VALUE = 2;
 export const TRANSFER_OWNER = 1;
 export const TRANSFER_TO = 2;
 export const TRANSFER_AMOUNT = 3;
+
+/*
+ * TRC-20 transfers: Transaction.Contract.ContractType.TriggerSmartContract and smart_contract.proto's
+ * TriggerSmartContract, plus Transaction.raw.fee_limit. Checked against tronweb 6.5.2's generated
+ * Tron_pb.cjs and smart_contract_pb.cjs.
+ */
+export const TRIGGER_SMART_CONTRACT = 31;
+export const TRIGGER_SMART_CONTRACT_TYPE_URL = 'type.googleapis.com/protocol.TriggerSmartContract';
+export const RAW_FEE_LIMIT = 18;
+export const TRIGGER_OWNER = 1;
+export const TRIGGER_CONTRACT = 2;
+export const TRIGGER_DATA = 4;
