@@ -389,6 +389,126 @@ describe('TRX RPC', function() {
       });
     });
 
+    describe('estimateTokenTransfer', function() {
+      const quote = (fields: object = {}) =>
+        [200, { result: { result: true }, energy_used: 64285, energy_penalty: 50000, constant_result: [word(1n)], transaction: { ret: [{}] }, ...fields }] as [number, any];
+      const ask = (extra: object = {}) => rpc().estimateTokenTransfer({ from: FROM, tokenAddress: TOKEN, to: TO, amount: '1500000', ...extra } as any);
+
+      it('simulates transfer(address,uint256) read-only from the sender, with the exact amount', async function() {
+        const big = 2n ** 80n + 1n;
+        routes['/wallet/triggerconstantcontract'] = quote();
+        expect(await ask({ amount: big.toString() })).to.deep.equal({ energyUsed: 64285, energyPenalty: 50000 });
+        expect(requests).to.have.length(1);
+        expect(requests[0].body).to.deep.equal({
+          owner_address: FROM,
+          contract_address: TOKEN,
+          function_selector: 'transfer(address,uint256)',
+          parameter: addrWord(TO) + word(big),
+          visible: true
+        });
+      });
+
+      it('takes the amount as a bigint or a safe number too', async function() {
+        routes['/wallet/triggerconstantcontract'] = quote();
+        await ask({ amount: 1500000n });
+        await ask({ amount: 1500000 });
+        expect(requests.map(r => r.body.parameter)).to.deep.equal([addrWord(TO) + word(1500000n), addrWord(TO) + word(1500000n)]);
+      });
+
+      it('reads an omitted penalty as zero, and accepts a token whose transfer returns nothing', async function() {
+        routes['/wallet/triggerconstantcontract'] = quote({ energy_penalty: undefined, constant_result: [''] });
+        expect(await ask()).to.deep.equal({ energyUsed: 64285, energyPenalty: 0 });
+      });
+
+      it('refuses a transfer the token says would fail (returns false)', async function() {
+        routes['/wallet/triggerconstantcontract'] = quote({ constant_result: [word(0n)] });
+        await expectReject(ask(), /would fail/);
+      });
+
+      it('refuses a reverted simulation, e.g. the sender lacks the tokens', async function() {
+        routes['/wallet/triggerconstantcontract'] = quote({ transaction: { ret: [{ ret: 'FAILED' }] } });
+        await expectReject(ask(), /reverted/);
+      });
+
+      it('refuses a call the node could not run, by code only', async function() {
+        routes['/wallet/triggerconstantcontract'] = [200, { result: { code: 'CONTRACT_VALIDATE_ERROR', message: '736563726574' } }];
+        await expectReject(ask(), /^TRX node triggerconstantcontract failed: CONTRACT_VALIDATE_ERROR$/);
+      });
+
+      for (const [name, fields] of [
+        ['no energy_used', { energy_used: undefined }],
+        ['a negative energy_used', { energy_used: -1 }],
+        ['a fractional energy_used', { energy_used: 1.5 }],
+        ['energy_used as a string', { energy_used: '64285' }],
+        ['a penalty larger than the energy used', { energy_penalty: 70000 }],
+        ['a malformed return value', { constant_result: [word(1n) + word(1n)] }],
+        ['a return value that is not a canonical bool', { constant_result: [word(2n)] }]
+      ] as Array<[string, object]>) {
+        it(`refuses ${name}`, async function() {
+          routes['/wallet/triggerconstantcontract'] = quote(fields);
+          await expectReject(ask(), /unexpected (energy|transfer)/);
+        });
+      }
+
+      it('refuses amounts that are not a positive uint256 of base units, and bad addresses, without asking the node', async function() {
+        for (const amount of [0, '0', '01', '1.5', '1e6', -1, 1.5, 2 ** 53, (2n ** 256n).toString(), null]) {
+          await expectReject(ask({ amount }), /Invalid TRC-20 amount/);
+        }
+        await expectReject(ask({ from: TronWeb.address.toHex(FROM) }), /Invalid TRX address/);
+        await expectReject(ask({ to: TO.slice(0, -1) + (TO.endsWith('a') ? 'b' : 'a') }), /Invalid TRX address/);
+        await expectReject(ask({ tokenAddress: 'Tnope' }), /Invalid TRX token address/);
+        expect(requests).to.deep.equal([]);
+      });
+    });
+
+    describe('getEnergyParameters', function() {
+      const chainParameters = (extra: object[]) => [200, {
+        chainParameter: [
+          { key: 'getTransactionFee', value: 1000 },
+          { key: 'getCreateAccountFee', value: 100000 },
+          { key: 'getCreateNewAccountFeeInSystemContract', value: 1000000 },
+          { key: 'getCreateNewAccountBandwidthRate', value: 1 },
+          ...extra
+        ]
+      }] as [number, any];
+
+      it('returns the Energy price and the largest fee limit, leaving the native parameters as they were', async function() {
+        routes['/wallet/getchainparameters'] = chainParameters([{ key: 'getEnergyFee', value: 100 }, { key: 'getMaxFeeLimit', value: 15000000000 }]);
+        expect(await rpc().getEnergyParameters()).to.deep.equal({ energyFee: 100, maxFeeLimit: 15000000000 });
+        expect(Object.keys(await rpc().getChainParameters())).to.deep.equal(['transactionFee', 'createAccountFee', 'createNewAccountFeeInSystemContract', 'createNewAccountBandwidthRate']);
+      });
+
+      it('rejects a missing or invalid Energy parameter', async function() {
+        routes['/wallet/getchainparameters'] = chainParameters([{ key: 'getMaxFeeLimit', value: 15000000000 }]);
+        await expectReject(rpc().getEnergyParameters(), /getEnergyFee/);
+        routes['/wallet/getchainparameters'] = chainParameters([{ key: 'getEnergyFee', value: 100 }, { key: 'getMaxFeeLimit', value: 'lots' }]);
+        await expectReject(rpc().getEnergyParameters(), /getMaxFeeLimit/);
+      });
+    });
+
+    describe('getAccountEnergy', function() {
+      it('returns the staked or delegated Energy still available, leaving bandwidth resources as they were', async function() {
+        routes['/wallet/getaccountresource'] = [200, { freeNetLimit: 5000, EnergyLimit: 100000, EnergyUsed: 30000, TotalEnergyLimit: 180000000000 }];
+        expect(await rpc().getAccountEnergy({ address: FROM })).to.deep.equal({ stakedEnergyRemaining: 70000 });
+        expect(await rpc().getAccountResources({ address: FROM })).to.deep.equal({ freeNetRemaining: 5000, stakedNetRemaining: 0 });
+      });
+
+      it('counts omitted fields as zero and never reports a negative remainder', async function() {
+        routes['/wallet/getaccountresource'] = [200, {}];
+        expect(await rpc().getAccountEnergy({ address: FROM })).to.deep.equal({ stakedEnergyRemaining: 0 });
+        routes['/wallet/getaccountresource'] = [200, { EnergyLimit: 10, EnergyUsed: 20 }];
+        expect(await rpc().getAccountEnergy({ address: FROM })).to.deep.equal({ stakedEnergyRemaining: 0 });
+      });
+
+      it('rejects values that are not whole numbers, and an invalid address without asking the node', async function() {
+        routes['/wallet/getaccountresource'] = [200, { EnergyLimit: 'lots' }];
+        await expectReject(rpc().getAccountEnergy({ address: FROM }), /resource/);
+        const before = requests.length;
+        await expectReject(rpc().getAccountEnergy({ address: 'Tnope' }), /Invalid TRX address/);
+        expect(requests).to.have.length(before);
+      });
+    });
+
     describe('getTokenTransfers', function() {
       const txid = 'ef'.repeat(32);
       const info = (log: any[], extra = {}) =>

@@ -1,4 +1,4 @@
-import { Transactions, TronWeb, Validation } from '@bitpay-labs/crypto-wallet-core';
+import { Transactions, TronWeb, Utils, Validation } from '@bitpay-labs/crypto-wallet-core';
 
 /** Connection settings for a TRON full node's HTTP API. There is no default endpoint. */
 export interface TrxRpcConfig {
@@ -56,6 +56,31 @@ export interface TrxTokenTransfers {
 
 // keccak256('Transfer(address,address,uint256)')
 const TRANSFER_TOPIC = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+
+export interface TrxEnergyParameters {
+  /** Sun per unit of Energy */
+  energyFee: number;
+  /** Largest fee_limit a transaction may set, in sun */
+  maxFeeLimit: number;
+}
+
+const ENERGY_PARAMETERS: { [key in keyof TrxEnergyParameters]: string } = {
+  energyFee: 'getEnergyFee',
+  maxFeeLimit: 'getMaxFeeLimit'
+};
+
+/** A TRC-20 amount in base units, exactly (CWC Utils.Trx.parseTokenAmount), or an error. */
+function parseTokenAmount(amount: unknown): bigint {
+  const value = Utils.Trx.parseTokenAmount(amount);
+  if (value === undefined) {
+    throw new Error(`Invalid TRC-20 amount: ${amount}`);
+  }
+  return value;
+}
+
+// java-tron's result codes (e.g. SIGERROR, CONTRACT_VALIDATE_ERROR). Its messages are free text and never kept.
+const NODE_RESULT_CODE = /^[A-Z_]{1,64}$/;
+const nodeResultCode = (code: unknown): string => (typeof code === 'string' && NODE_RESULT_CODE.test(code) ? code : 'UNKNOWN');
 
 const CHAIN_PARAMETERS: { [key in keyof TrxChainParameters]: string } = {
   transactionFee: 'getTransactionFee',
@@ -176,7 +201,8 @@ export class TrxRpc {
    */
   private decodeOne(type: 'uint256' | 'uint8', hex: string, what: string): bigint;
   private decodeOne(type: 'string', hex: string, what: string): string;
-  private decodeOne(type: 'uint256' | 'uint8' | 'string', hex: string, what: string): bigint | string {
+  private decodeOne(type: 'bool', hex: string, what: string): boolean;
+  private decodeOne(type: 'uint256' | 'uint8' | 'string' | 'bool', hex: string, what: string): bigint | string | boolean {
     const abi = this.tronWeb.utils.abi;
     let value: unknown;
     try {
@@ -187,13 +213,18 @@ export class TrxRpc {
     }
     const ok = type === 'string'
       ? typeof value === 'string' && Buffer.byteLength(value, 'utf8') <= MAX_TEXT_BYTES
-      : typeof value === 'bigint';
+      : type === 'bool' ? typeof value === 'boolean' : typeof value === 'bigint';
     if (!ok) throw new Error(`TRX node returned an unexpected ${what} result`);
-    return value as bigint | string;
+    return value as bigint | string | boolean;
   }
 
   /** A read-only contract call; nothing is signed or broadcast. Returns the raw output as hex. */
   private async constantCall(tokenAddress: string, selector: string, parameter = '', owner?: string): Promise<string> {
+    return (await this.constantResult(tokenAddress, selector, parameter, owner)).out;
+  }
+
+  /** constantCall's output, with the node's whole answer (e.g. the Energy the call used). */
+  private async constantResult(tokenAddress: string, selector: string, parameter = '', owner?: string): Promise<{ out: string; res: any }> {
     this.tokenHex(tokenAddress);
     const res = await this.call('triggerconstantcontract', {
       owner_address: owner || tokenAddress,
@@ -204,7 +235,7 @@ export class TrxRpc {
     });
     if (res.result?.result !== true) {
       // Only java-tron's code: its message is free text
-      const code = typeof res.result?.code === 'string' && /^[A-Z_]{1,64}$/.test(res.result.code) ? res.result.code : 'UNKNOWN';
+      const code = nodeResultCode(res.result?.code);
       throw new TrxRpcError(`TRX node triggerconstantcontract failed: ${code}`, { code });
     }
     if (res.transaction?.ret?.[0]?.ret === 'FAILED') {
@@ -215,7 +246,33 @@ export class TrxRpc {
     if (!Array.isArray(out) || out.length !== 1 || typeof out[0] !== 'string') {
       throw new Error(`TRX node returned an unexpected ${selector.split('(')[0]} result`);
     }
-    return out[0].toLowerCase();
+    return { out: out[0].toLowerCase(), res };
+  }
+
+  /**
+   * The Energy a TRC-20 transfer of `amount` (exact base units) from `from` to `to` would use now, by
+   * simulating transfer(address,uint256) read-only as `from`; nothing is signed or broadcast. energyPenalty is
+   * the Dynamic Energy Model's part of energyUsed. A transfer that would revert (e.g. `from` lacks the tokens)
+   * or that the token says would fail is refused, never quoted.
+   */
+  async estimateTokenTransfer(params: { from: string; tokenAddress: string; to: string; amount: string | bigint | number }): Promise<{ energyUsed: number; energyPenalty: number }> {
+    const { from, tokenAddress, to } = params;
+    const amount = parseTokenAmount(params.amount);
+    this.tokenHex(tokenAddress);
+    this.checkAddress(from);
+    this.checkAddress(to);
+    const parameter = this.tronWeb.utils.abi.encodeParams(['address', 'uint256'], [to, amount]).slice(2);
+    const { out, res } = await this.constantResult(tokenAddress, 'transfer(address,uint256)', parameter, from);
+    // A token may return nothing (pre-standard ones); one that returns must say true
+    if (out !== '' && !this.decodeOne('bool', out, 'transfer')) {
+      throw new Error('TRC-20 transfer would fail: the token returned false');
+    }
+    const energyUsed = res.energy_used;
+    const energyPenalty = res.energy_penalty ?? 0;
+    if (!isWhole(energyUsed) || !isWhole(energyPenalty) || energyPenalty > energyUsed) {
+      throw new Error('TRX node returned an unexpected energy estimate');
+    }
+    return { energyUsed, energyPenalty };
   }
 
   /** The address's token balance in the token's smallest unit, exact. Read-only: balanceOf. */
@@ -321,26 +378,46 @@ export class TrxRpc {
 
   /** Bandwidth the account can still use now, from its daily free allowance and from staking. */
   async getAccountResources({ address }: { address: string }): Promise<TrxAccountResources> {
-    this.checkAddress(address);
-    const r = await this.call('getaccountresource', { address, visible: true });
-    const field = (k: string) => {
-      const v = r[k] ?? 0;
-      if (!isWhole(v)) throw new Error(`TRX node returned an invalid resource value for ${k}`);
-      return v;
-    };
+    const field = await this.accountResources(address);
     return {
       freeNetRemaining: Math.max(0, field('freeNetLimit') - field('freeNetUsed')),
       stakedNetRemaining: Math.max(0, field('NetLimit') - field('NetUsed'))
     };
   }
 
+  /** Energy the account can still use now from staking or delegation; past that, Energy burns TRX. */
+  async getAccountEnergy({ address }: { address: string }): Promise<{ stakedEnergyRemaining: number }> {
+    const field = await this.accountResources(address);
+    return { stakedEnergyRemaining: Math.max(0, field('EnergyLimit') - field('EnergyUsed')) };
+  }
+
+  /** A reader of getaccountresource's whole-number fields; the node omits zeros. */
+  private async accountResources(address: string): Promise<(k: string) => number> {
+    this.checkAddress(address);
+    const r = await this.call('getaccountresource', { address, visible: true });
+    return (k: string) => {
+      const v = r[k] ?? 0;
+      if (!isWhole(v)) throw new Error(`TRX node returned an invalid resource value for ${k}`);
+      return v;
+    };
+  }
+
   async getChainParameters(): Promise<TrxChainParameters> {
+    return this.chainParameters<TrxChainParameters>(CHAIN_PARAMETERS);
+  }
+
+  /** The Energy price (sun per Energy) and the largest fee_limit a transaction may set (sun). */
+  async getEnergyParameters(): Promise<TrxEnergyParameters> {
+    return this.chainParameters<TrxEnergyParameters>(ENERGY_PARAMETERS);
+  }
+
+  private async chainParameters<T>(keys: { [name in keyof T]: string }): Promise<T> {
     const res = await this.call('getchainparameters', {}, 'get');
     if (!Array.isArray(res.chainParameter)) {
       throw new Error('TRX node returned no chain parameters');
     }
-    const out = {} as TrxChainParameters;
-    for (const [name, key] of Object.entries(CHAIN_PARAMETERS)) {
+    const out = {} as T;
+    for (const [name, key] of Object.entries(keys) as Array<[string, string]>) {
       const entry = res.chainParameter.find(p => p?.key === key);
       if (!entry) throw new Error(`TRX node did not return chain parameter ${key}`);
       const value = entry.value ?? 0;
@@ -373,7 +450,7 @@ export class TrxRpc {
     const res = await this.call('broadcasthex', { transaction: rawTx });
     if (res.result !== true) {
       // java-tron's response codes (e.g. SIGERROR, DUP_TRANSACTION_ERROR); its message is free text and left out
-      const code = typeof res.code === 'string' && /^[A-Z_]{1,64}$/.test(res.code) ? res.code : 'UNKNOWN';
+      const code = nodeResultCode(res.code);
       throw new TrxRpcError(`TRX broadcast rejected: ${code}`, { code });
     }
     if (typeof res.txid !== 'string' || res.txid.toLowerCase() !== txid) {
