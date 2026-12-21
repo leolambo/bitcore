@@ -135,8 +135,9 @@ class ChainProxy {
     return this.get(chain).checkUtxos(opts);
   }
 
-  checkValidTxAmount(chain: string, output): boolean {
-    return this.get(chain).checkValidTxAmount(output);
+  /** opts: the proposal's options, e.g. tokenAddress for a token amount on chains whose token amounts differ */
+  checkValidTxAmount(chain: string, output, opts?): boolean {
+    return this.get(chain).checkValidTxAmount(output, opts);
   }
 
   isUTXOChain(chain: string): boolean {

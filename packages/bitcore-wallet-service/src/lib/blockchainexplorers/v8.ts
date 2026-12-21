@@ -3,7 +3,8 @@ import {
   BitcoreLib as Bitcore,
   BitcoreLibCash,
   BitcoreLibDoge,
-  BitcoreLibLtc
+  BitcoreLibLtc,
+  Utils as CWCUtils
 } from '@bitpay-labs/crypto-wallet-core';
 import { singleton } from 'preconditions';
 import * as request from 'request-promise-native';
@@ -635,6 +636,22 @@ export class V8 {
   getTrxResources(opts: { from: string; to?: string }, cb: (err: Error | null, result?: any) => void) {
     const query = opts.to ? '?to=' + encodeURIComponent(opts.to) : '';
     this._getJson(this.baseUrl + '/resources/' + encodeURIComponent(opts.from) + query, cb);
+  }
+
+  /**
+   * What an Energy quote for a TRC-20 transfer needs: the Energy a simulated transfer of `amount` (exact base
+   * units, a decimal string) uses now, the sender's staked Energy left, and the Energy price and largest fee limit.
+   */
+  getTrxTokenTransferEnergy(
+    opts: { tokenAddress: string; from: string; to: string; amount: string },
+    cb: (err: Error | null, result?: any) => void
+  ) {
+    // Sent in the query, so only the decimal form; the same exact amounts the TRC-20 codec encodes
+    if (typeof opts.amount !== 'string' || CWCUtils.Trx.parseTokenAmount(opts.amount) === undefined) {
+      return cb(new Error('TRC-20 amount must be an exact decimal string of base units'));
+    }
+    const query = '?to=' + encodeURIComponent(opts.to) + '&amount=' + opts.amount;
+    this._getJson(this.baseUrl + '/token/' + encodeURIComponent(opts.tokenAddress) + '/transferenergy/' + encodeURIComponent(opts.from) + query, cb);
   }
 
   private _getJson(url: string, cb: (err: Error | null, result?: any) => void) {

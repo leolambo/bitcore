@@ -54,7 +54,7 @@ export interface IChain {
   checkTxUTXOs(server: WalletService, txp: ITxProposal, opts: { noCashAddr: boolean } & any, cb);
   selectTxInputs(server: WalletService, txp: ITxProposal, wallet: IWallet, opts: { utxosToExclude: any[] } & any, cb);
   checkUtxos(opts: { fee: number; inputs: any[] });
-  checkValidTxAmount(output): boolean;
+  checkValidTxAmount(output, opts?: { tokenAddress?: string }): boolean;
   isUTXOChain(): boolean;
   isSingleAddress(): boolean;
   supportsMultisig(): boolean;
