@@ -41,22 +41,11 @@ export class TrxWalletTransactionsStream extends TransformWithEventPipe {
 }
 
 /**
- * A TRC-20 amount as a number, when a number holds it exactly. Wallet consumers (BWS) add amounts up as
- * numbers, so a larger one is refused rather than rounded.
- */
-export function exactAmount(value: bigint, what = 'amount'): number {
-  if (value > BigInt(Number.MAX_SAFE_INTEGER) || value < -BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new Error(`TRC-20 ${what} is too large to report as an exact number`);
-  }
-  return Number(value);
-}
-
-/**
  * Turns TRC-20 transactions into wallet history lines, one per Transfer event that touches the wallet (one
  * transaction can move the token several times, even by the same amount). Each transaction is taken once,
- * however many of the wallet's address histories list it. Amounts are in the token's smallest unit; fee is
- * the TRX (sun) the sender paid. Per transaction, the amounts of each category must add up exactly too,
- * because BWS sums them.
+ * however many of the wallet's address histories list it. satoshis is the amount in the token's base units as
+ * an exact decimal string (negative for send), since token amounts can be far past 2^53; fee is the TRX (sun)
+ * the sender paid, a number as for native lines.
  */
 export class TrxTokenWalletTransactionsStream extends TransformWithEventPipe {
   private addresses: Set<string>;
@@ -71,7 +60,6 @@ export class TrxTokenWalletTransactionsStream extends TransformWithEventPipe {
     if (this.seen.has(record.txid)) return done();
     this.seen.add(record.txid);
     try {
-      const sums = { send: 0n, receive: 0n, move: 0n };
       const lines: string[] = [];
       for (const t of record.transfers) {
         const sending = this.addresses.has(t.from);
@@ -79,8 +67,6 @@ export class TrxTokenWalletTransactionsStream extends TransformWithEventPipe {
         if (!sending && !receiving) continue;
         const category = sending ? (receiving ? 'move' : 'send') : 'receive';
         const value = BigInt(t.value);
-        sums[category] += value;
-        exactAmount(sums[category]);
         const line = {
           txid: record.txid,
           chain: record.chain,
@@ -88,7 +74,7 @@ export class TrxTokenWalletTransactionsStream extends TransformWithEventPipe {
           height: record.blockHeight,
           blockTime: record.blockTime,
           category,
-          satoshis: exactAmount(category === 'send' ? -value : value),
+          satoshis: (category === 'send' ? -value : value).toString(),
           fee: record.fee,
           from: t.from,
           address: t.to,

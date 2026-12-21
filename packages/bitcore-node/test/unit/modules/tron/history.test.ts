@@ -147,10 +147,10 @@ describe('TRX history', function() {
         const lines = await collect(stream);
         const base = (n: number) => ({ txid: txid(n), chain: 'TRX', network: 'regtest', height: 100 - n, blockTime: at(100 - n).toISOString(), fee: 345_000, tokenAddress: TOKEN });
         expect(lines).to.deep.equal([
-          { ...base(1), category: 'receive', satoshis: 5, from: OTHER, address: WALLET },
-          { ...base(1), category: 'receive', satoshis: 5, from: OTHER, address: WALLET },
-          { ...base(2), category: 'send', satoshis: -2_000_000, from: WALLET, address: OTHER },
-          { ...base(3), category: 'move', satoshis: 3, from: WALLET, address: WALLET2 }
+          { ...base(1), category: 'receive', satoshis: '5', from: OTHER, address: WALLET },
+          { ...base(1), category: 'receive', satoshis: '5', from: OTHER, address: WALLET },
+          { ...base(2), category: 'send', satoshis: '-2000000', from: WALLET, address: OTHER },
+          { ...base(3), category: 'move', satoshis: '3', from: WALLET, address: WALLET2 }
         ]);
         expect(streamTransfers.called).to.equal(false);
       });
@@ -183,16 +183,21 @@ describe('TRX history', function() {
         });
       });
 
-      it('fails rather than report an amount a number cannot hold exactly', async function() {
-        tokenStreams[WALLET] = source([record(1, [[OTHER, WALLET, '9007199254740992']]) as any]);
+      it('writes amounts as exact strings of base units, past 2^53 and up to uint256, with the TRX fee a number', async function() {
+        const max = (2n ** 256n - 1n).toString();
+        tokenStreams[WALLET] = source([
+          record(1, [[OTHER, WALLET, '9007199254740993'], [OTHER, WALLET, max]]) as any,
+          record(2, [[WALLET, OTHER, (2n ** 80n).toString()]], { fee: 7 }) as any
+        ]);
         tokenStreams[WALLET2] = source([]);
-        await expectReject(collect(await history()), err => expect(err.message).to.match(/exact/));
-      });
-
-      it('fails when one transaction\'s amounts on one side add up past an exact number', async function() {
-        tokenStreams[WALLET] = source([record(1, [[OTHER, WALLET, '9007199254740991'], [OTHER, WALLET, '1']]) as any]);
-        tokenStreams[WALLET2] = source([]);
-        await expectReject(collect(await history()), err => expect(err.message).to.match(/exact/));
+        const lines = await collect(await history());
+        expect(lines.map(l => [l.category, l.satoshis, l.fee])).to.deep.equal([
+          ['receive', '9007199254740993', 345_000],
+          ['receive', max, 345_000],
+          ['send', '-' + (2n ** 80n).toString(), 7]
+        ]);
+        // As written on the wire: strings, never JSON numbers
+        expect(JSON.stringify(lines[0])).to.include('"satoshis":"9007199254740993"');
       });
     });
 
@@ -203,18 +208,18 @@ describe('TRX history', function() {
         const rows = await collect(await csp.streamAddressTransactions({ chain: 'TRX', network: 'regtest', address: WALLET, args: { tokenAddress: TOKEN, limit: '3' } }));
         const base = { chain: 'TRX', network: 'regtest', txid: txid(1), blockHeight: 99, blockTime: at(99), blockTimeNormalized: at(99), tokenAddress: TOKEN, fee: 345_000, confirmations: 2 };
         expect(rows).to.deep.equal([
-          { ...base, from: OTHER, to: WALLET, value: 5 },
-          { ...base, from: WALLET, to: OTHER, value: 7 }
+          { ...base, from: OTHER, to: WALLET, value: '5' },
+          { ...base, from: WALLET, to: OTHER, value: '7' }
         ]);
         expect(streamTokenTransfers.firstCall.args[0]).to.deep.include({ address: WALLET, tokenAddress: TOKEN, args: { limit: 3, startBlock: undefined, endBlock: undefined } });
         expect(streamTransfers.called).to.equal(false);
       });
 
-      it('fails rather than report an amount a number cannot hold exactly', async function() {
+      it('gives values as exact strings of base units past 2^53', async function() {
         sandbox.stub(csp, 'getRpc').returns({ getTip: sinon.stub().resolves({ height: 100, hash: '', time: 0 }) } as unknown as TrxRpc);
         tokenStreams[WALLET] = source([record(1, [[OTHER, WALLET, (2n ** 64n).toString()]]) as any]);
-        await expectReject(collect(await csp.streamAddressTransactions({ chain: 'TRX', network: 'regtest', address: WALLET, args: { tokenAddress: TOKEN } })), err =>
-          expect(err.message).to.match(/exact/));
+        const rows = await collect(await csp.streamAddressTransactions({ chain: 'TRX', network: 'regtest', address: WALLET, args: { tokenAddress: TOKEN } }));
+        expect(rows.map(r => [r.value, r.fee])).to.deep.equal([[(2n ** 64n).toString(), 345_000]]);
       });
     });
 

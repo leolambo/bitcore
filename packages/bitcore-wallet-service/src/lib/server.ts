@@ -57,6 +57,7 @@ import {
   Wallet
 } from './model';
 import { Storage } from './storage';
+import type { IHistoryAmounts } from '../types/chain';
 import type { ExternalServicesConfig } from '../types/externalservices';
 import type { GetAddressesOpts, UpgradeCheckOpts } from '../types/server';
 
@@ -4151,8 +4152,23 @@ export class WalletService implements IWalletService {
     });
   }
 
-  _normalizeTxHistory(walletId, txs: any[], dustThreshold, bcHeight, cb) {
+  /**
+   * @param amounts - The chain's amount policy for this history (ChainService.getHistoryAmounts). Without one,
+   *   amounts are JavaScript numbers, as they always were.
+   */
+  _normalizeTxHistory(walletId, txs: any[], dustThreshold, bcHeight, cb, amounts?: IHistoryAmounts) {
     if (!txs?.length) return cb(null, txs);
+
+    try {
+      for (const tx of txs) amounts?.check(tx);
+    } catch (err) {
+      return cb(err);
+    }
+    const absAmount = tx => (amounts ? amounts.abs(tx.satoshis) : Math.abs(tx.satoshis));
+    const sumOutputs = tx => amounts
+      ? amounts.sum(tx.outputs.map(o => o.amount))
+      : Math.abs(tx.outputs.reduce((sum, o) => sum += o.amount, 0)) || Math.abs(tx.satoshis);
+    const isDust = amount => (amounts ? amounts.isDust(amount, dustThreshold) : amount < dustThreshold);
 
     // console.log('[server.js.2915:txs:] IN NORMALIZE',txs); //TODO
 
@@ -4171,11 +4187,11 @@ export class WalletService implements IWalletService {
       //      return false;
 
       if (tx.category == 'receive') {
-        if (tx.satoshis < dustThreshold) return false;
+        if (isDust(tx.satoshis)) return false;
 
         const output = {
           address: tx.address,
-          amount: Math.abs(tx.satoshis)
+          amount: absAmount(tx)
         };
         if (seenReceive[tx.txid]) {
           seenReceive[tx.txid].outputs.push(output);
@@ -4189,7 +4205,7 @@ export class WalletService implements IWalletService {
       if (tx.category == 'send') {
         const output = {
           address: tx.address,
-          amount: Math.abs(tx.satoshis)
+          amount: absAmount(tx)
         };
         if (seenSend[tx.txid]) {
           seenSend[tx.txid].outputs.push(output);
@@ -4205,11 +4221,12 @@ export class WalletService implements IWalletService {
       if (tx.category == 'move' && !indexedSend[tx.txid]) {
         const output = {
           address: tx.address,
-          amount: Math.abs(tx.satoshis)
+          amount: absAmount(tx)
         };
 
         if (moves[tx.txid]) {
-          moves[tx.txid].outputs.push(output);
+          // An amount policy may keep amounts as strings
+          moves[tx.txid].outputs.push(output as typeof moves[string]['outputs'][number]);
           return false;
         } else {
           moves[tx.txid] = tx;
@@ -4274,7 +4291,7 @@ export class WalletService implements IWalletService {
           fees: tx.fee ?? (indexedFee[tx.txid] ? Math.abs(indexedFee[tx.txid].satoshis) : null),
           time: t,
           size: tx.size,
-          amount: 0,
+          amount: 0 as number | string,
           action: undefined,
           addressTo: undefined,
           outputs: undefined,
@@ -4297,19 +4314,19 @@ export class WalletService implements IWalletService {
         switch (tx.category) {
           case 'send':
             ret.action = 'sent';
-            ret.amount = Math.abs(tx.outputs.reduce((sum, o) => sum += o.amount, 0)) || Math.abs(tx.satoshis);
+            ret.amount = sumOutputs(tx);
             ret.addressTo = tx.outputs ? tx.outputs[0].address : null;
             ret.outputs = tx.outputs;
             break;
           case 'receive':
             ret.action = 'received';
             ret.outputs = tx.outputs;
-            ret.amount = Math.abs(tx.outputs.reduce((sum, o) => sum += o.amount, 0)) || Math.abs(tx.satoshis);
-            ret.dust = ret.amount < dustThreshold;
+            ret.amount = sumOutputs(tx);
+            ret.dust = isDust(ret.amount);
             break;
           case 'move':
             ret.action = 'moved';
-            ret.amount = Math.abs(tx.satoshis);
+            ret.amount = absAmount(tx);
             ret.addressTo = tx.outputs && tx.outputs.length ? tx.outputs[0].address : null;
             ret.outputs = tx.outputs;
             break;
@@ -4867,6 +4884,8 @@ export class WalletService implements IWalletService {
       wallet.tokenAddress = opts.tokenAddress;
       walletCacheKey = `${wallet.id}-${opts.tokenAddress}`;
     }
+    // How this history's amounts are read: decided by the wallet's chain and the requested token, not by its rows
+    const historyAmounts = ChainService.getHistoryAmounts(wallet.chain, { tokenAddress: opts.tokenAddress });
 
     if (opts.multisigContractAddress) {
       wallet.multisigContractAddress = opts.multisigContractAddress;
@@ -4951,7 +4970,7 @@ export class WalletService implements IWalletService {
 
               lastTxs = inTxs;
               return next();
-            });
+            }, historyAmounts);
           });
         },
         next => {

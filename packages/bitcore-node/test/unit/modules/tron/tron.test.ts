@@ -159,26 +159,25 @@ describe('TRX module', function() {
       it('returns an address token balance from balanceOf', async function() {
         rpc.getTokenBalance.resolves(1_500_000n);
         expect(await csp.getBalanceForAddress({ chain: 'TRX', network: 'regtest', address: ADDRESS, args: { tokenAddress: TOKEN } }))
-          .to.deep.equal({ confirmed: 1_500_000, unconfirmed: 0, balance: 1_500_000 });
+          .to.deep.equal({ confirmed: '1500000', unconfirmed: '0', balance: '1500000' });
         expect(rpc.getTokenBalance.firstCall.args[0]).to.deep.equal({ address: ADDRESS, tokenAddress: TOKEN });
         expect(rpc.getBalance.called).to.equal(false);
       });
 
-      it('refuses a token balance a number cannot hold exactly', async function() {
-        rpc.getTokenBalance.resolves(2n ** 53n);
-        await expectReject(csp.getBalanceForAddress({ chain: 'TRX', network: 'regtest', address: ADDRESS, args: { tokenAddress: TOKEN } }), /exact/);
+      it('gives a token balance past 2^53 as an exact string', async function() {
+        rpc.getTokenBalance.resolves(2n ** 70n + 1n);
+        expect(await csp.getBalanceForAddress({ chain: 'TRX', network: 'regtest', address: ADDRESS, args: { tokenAddress: TOKEN } }))
+          .to.deep.equal({ confirmed: (2n ** 70n + 1n).toString(), unconfirmed: '0', balance: (2n ** 70n + 1n).toString() });
       });
 
-      it('sums the wallet token balance exactly, and refuses a total past the largest exact number', async function() {
+      it('sums the wallet token balance exactly, as a string', async function() {
         const wallet = { _id: new ObjectId(), chain: 'TRX', network: 'regtest' } as any;
         sandbox.stub(csp, 'getWalletAddresses').resolves([{ address: ADDRESS }, { address: OTHER }] as any);
-        rpc.getTokenBalance.withArgs({ address: ADDRESS, tokenAddress: TOKEN }).resolves(BigInt(Number.MAX_SAFE_INTEGER) - 1n)
-          .withArgs({ address: OTHER, tokenAddress: TOKEN }).resolves(1n);
+        rpc.getTokenBalance.withArgs({ address: ADDRESS, tokenAddress: TOKEN }).resolves(BigInt(Number.MAX_SAFE_INTEGER))
+          .withArgs({ address: OTHER, tokenAddress: TOKEN }).resolves(2n);
         expect(await csp.getWalletBalance({ chain: 'TRX', network: 'regtest', wallet, args: { tokenAddress: TOKEN } }))
-          .to.deep.equal({ confirmed: Number.MAX_SAFE_INTEGER, unconfirmed: 0, balance: Number.MAX_SAFE_INTEGER });
+          .to.deep.equal({ confirmed: '9007199254740993', unconfirmed: '0', balance: '9007199254740993' });
         expect(rpc.getBalance.called).to.equal(false);
-        rpc.getTokenBalance.withArgs({ address: OTHER, tokenAddress: TOKEN }).resolves(2n);
-        await expectReject(csp.getWalletBalance({ chain: 'TRX', network: 'regtest', wallet, args: { tokenAddress: TOKEN } }), /exact/);
       });
 
       it('refuses an invalid token address as a bad request, without asking the node', async function() {
