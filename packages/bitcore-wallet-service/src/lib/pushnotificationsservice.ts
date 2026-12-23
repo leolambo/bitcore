@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import path from 'path';
+import { Validation } from '@bitpay-labs/crypto-wallet-core';
 import * as async from 'async';
 import _ from 'lodash';
 import 'source-map-support/register';
@@ -8,6 +9,7 @@ import request from 'request';
 import defaultRequest from 'request';
 import sjcl from 'sjcl';
 import config from '../config';
+import { trxTokenOpts } from './chain/trx';
 import { Common } from './common';
 import logger from './logger';
 import { MessageBroker } from './messagebroker';
@@ -67,6 +69,32 @@ const PUSHNOTIFICATIONS_TYPES = {
     dataOnly: true
   }
 };
+
+// A TRON contract address: Base58 with a T, where EVM tokens are 0x hex and SPL tokens are not TRON addresses
+const isTrxTokenAddress = (address: unknown) => typeof address === 'string' && Validation.validateAddress('trx', 'mainnet', address);
+// A TRX token amount: whole base units as plain digits
+const TOKEN_UNITS = /^\d+$/;
+// Token decimals shown: at most 6 (as for other tokens), at least 2, and more where smaller amounts need them
+const TOKEN_MAX_DECIMALS = 6;
+const TOKEN_MIN_DECIMALS = 2;
+
+/**
+ * Exact base units as a token amount, e.g. '1208925819614629174706179' with 6 decimals as
+ * '1,208,925,819,614,629,174.706179': in BigInt, never a number, which rounds past 2^53. Round only to
+ * the displayed precision. Returns undefined if the amount is not plain digits.
+ */
+function formatTokenUnits(amount: unknown, decimals: number): string | undefined {
+  const digits = typeof amount === 'string' ? amount : typeof amount === 'number' && Number.isSafeInteger(amount) ? String(amount) : '';
+  if (!TOKEN_UNITS.test(digits) || !Number.isSafeInteger(decimals) || decimals < 0) return undefined;
+  const shownDecimals = Math.min(decimals, TOKEN_MAX_DECIMALS);
+  const divisor = 10n ** BigInt(decimals - shownDecimals);
+  const units = (BigInt(digits) + divisor / 2n) / divisor;
+  const scale = 10n ** BigInt(shownDecimals);
+  const whole = (units / scale).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  let fraction = shownDecimals ? (units % scale).toString().padStart(shownDecimals, '0') : '';
+  while (fraction.length > TOKEN_MIN_DECIMALS && fraction.endsWith('0')) fraction = fraction.slice(0, -1);
+  return `${whole}.${fraction.padEnd(TOKEN_MIN_DECIMALS, '0')}`;
+}
 
 export interface IPushNotificationService {
   templatePath: string;
@@ -500,7 +528,8 @@ export class PushNotificationsService {
       xaut: 'XAUT',
       weth: 'WETH',
       'usdc.e': 'USDC.e',
-      sol: 'SOL'
+      sol: 'SOL',
+      trx: 'TRX'
     };
     const data = _.cloneDeep(notification.data);
     data.subjectPrefix = _.trim(this.subjectPrefix + ' ');
@@ -509,7 +538,19 @@ export class PushNotificationsService {
         let unit = recipient.unit.toLowerCase();
         let label = UNIT_LABELS[unit];
         const opts = {} as any;
-        if (data.tokenAddress) {
+        // Set for a TRC-20 amount, which is formatted exactly
+        let exactAmount: string | undefined;
+        if (unit === 'trx' && data.tokenAddress && isTrxTokenAddress(data.tokenAddress)) {
+          // TRC-20: only the tokens BWS supports, by exact (case-sensitive) address, never looked up elsewhere.
+          // Its amount is an exact decimal string of base units, often past 2^53: formatted without a number.
+          const token = trxTokenOpts(data.tokenAddress);
+          if (!token) {
+            return cb(new Error(`Push notifications for unsupported tokens are not allowed: ${data.tokenAddress}`));
+          }
+          const formatted = formatTokenUnits(data.amount, token.decimals);
+          if (formatted === undefined) return cb(new Error('Could not format amount'));
+          exactAmount = formatted + ' ' + (UNIT_LABELS[token.symbol.toLowerCase()] || token.symbol.toUpperCase());
+        } else if (data.tokenAddress) {
           const tokenAddress = data.tokenAddress.toLowerCase();
           if (Constants.ETH_TOKEN_OPTS[tokenAddress]) {
             unit = Constants.ETH_TOKEN_OPTS[tokenAddress].symbol.toLowerCase();
@@ -552,7 +593,7 @@ export class PushNotificationsService {
             }
           }
         }
-        data.amount = Utils.formatAmount(+data.amount, unit, opts) + ' ' + label;
+        data.amount = exactAmount ?? Utils.formatAmount(+data.amount, unit, opts) + ' ' + label;
       } catch (ex) {
         return cb(new Error('Could not format amount' + ex));
       }

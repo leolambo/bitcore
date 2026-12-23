@@ -1,5 +1,7 @@
 import { BitcoreLib, Deriver, Transactions, Utils, Validation } from '@bitpay-labs/crypto-wallet-core';
+import config from '../../../config';
 import { IChain, IHistoryAmounts } from '../../../types/chain';
+import { Common } from '../../common';
 import { Defaults } from '../../common/defaults';
 import { ClientError } from '../../errors/clienterror';
 import { Errors } from '../../errors/errordefinitions';
@@ -19,6 +21,8 @@ const TRC20_ENERGY_MARGIN_PERCENT = 20;
 
 const isNonNegativeInteger = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const sumBig = (xs: Array<number | string | bigint | undefined>) => xs.reduce<bigint>((sum, x) => sum + BigInt(x || 0), 0n);
+// A transaction id: 32 bytes of hex
+const TXID_HEX = /^[0-9a-fA-F]{64}$/;
 // A whole number in decimal, optionally negative: no space, fraction, exponent or prefix
 const INTEGER_DIGITS = /^-?\d+$/;
 /** x as a bigint if it is a safe integer, a bigint or a digit string; undefined if it is anything else. */
@@ -78,6 +82,30 @@ const heldFee = (txp): bigint => {
  */
 const outputsTotal = (txp): bigint => (txp.outputs || []).reduce((sum: bigint, o) => sum + exactUnits(o.amount, 'locked amount'), 0n);
 
+export interface TrxTokenOpts {
+  address: string;
+  symbol: string;
+  decimals: number;
+  name?: string;
+}
+
+/**
+ * A TRC-20 token BWS supports (subscribes to confirmations of, and pushes), by its exact Base58 address:
+ * Constants.TRX_TOKEN_OPTS, then config.trx.supportedTokens. Undefined for any other token.
+ */
+export function trxTokenOpts(tokenAddress: unknown): TrxTokenOpts | undefined {
+  if (typeof tokenAddress !== 'string') return undefined;
+  const known = Common.Constants.TRX_TOKEN_OPTS?.[tokenAddress];
+  if (known) return known;
+  const configured = (config as any).trx?.supportedTokens;
+  if (!Array.isArray(configured)) return undefined;
+  return configured.find(t => t?.address === tokenAddress && isConfiguredToken(t));
+}
+
+const isConfiguredToken = (t): t is TrxTokenOpts =>
+  Validation.validateAddress('trx', 'mainnet', t.address) && typeof t.symbol === 'string' && !!t.symbol &&
+  Number.isSafeInteger(t.decimals) && t.decimals >= 0 && t.decimals <= 77;
+
 /**
  * TRON native single-signature transfers (TransferContract only).
  *
@@ -125,8 +153,9 @@ export class TrxChain implements IChain {
     return true;
   }
 
-  notifyConfirmations() {
-    return false;
+  /** Livenet only, like BTC and ETH: bitcore-node's TRX producer signals each solidified block with its txids. */
+  notifyConfirmations(network: string) {
+    return network === 'livenet';
   }
 
   getSizeSafetyMargin() {
@@ -167,8 +196,23 @@ export class TrxChain implements IChain {
     return null;
   }
 
-  onTx(_tx) {
-    return null;
+  /**
+   * A transfer to a wallet address, as bitcore-node signals it (one event per transfer): the incoming payment
+   * to notify, or null for an event that is not one. Native amounts are sun, a safe whole number; TRC-20
+   * amounts are exact decimal strings of base units, never numbers, which may already be rounded.
+   */
+  onTx(tx) {
+    if (typeof tx?.txid !== 'string' || !TXID_HEX.test(tx.txid)) return null;
+    const network = tx.network || 'mainnet';
+    if (typeof tx.to !== 'string' || !Validation.validateAddress('trx', network, tx.to)) return null;
+    const { tokenAddress, value } = tx;
+    if (tokenAddress !== undefined) {
+      if (typeof tokenAddress !== 'string' || !Validation.validateAddress('trx', network, tokenAddress)) return null;
+      if (typeof value !== 'string' || Utils.Trx.parseTokenAmount(value) === undefined) return null;
+    } else if (!Number.isSafeInteger(value) || value <= 0) {
+      return null;
+    }
+    return { txid: tx.txid, out: { address: tx.to, amount: value, tokenAddress } };
   }
 
   /**

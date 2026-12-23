@@ -55,6 +55,9 @@ const ObjectID = mongodb.ObjectID;
 const objectIdDate = function(date) {
   return Math.floor(date / 1000).toString(16) + '0000000000000000';
 };
+// Mongo's duplicate key error: a unique _id (or index) already holds the value
+const isDuplicateKey = (err): boolean => err?.code === 11000;
+
 export class Storage {
   static BCHEIGHT_KEY = 'bcheight';
   static collections = collections;
@@ -1640,6 +1643,56 @@ export class Storage {
         upsert: true
       },
       cb
+    );
+  }
+
+  /**
+   * TRX: stores the sub only if the copayer has none for this txid. An existing one, active or already
+   * confirmed, is kept as it is (storeTxConfirmationSub would replace it, and bring a confirmed one back). It
+   * goes in under a fixed _id, so two monitors inserting it at once cannot both succeed: the other gets a
+   * duplicate key. No index changes. cb(err, inserted)
+   */
+  storeTrxTxConfirmationSubIfAbsent(txConfirmationSub, cb: (err?, inserted?: boolean) => void) {
+    const { copayerId, txid } = txConfirmationSub;
+    this.db.collection(collections.TX_CONFIRMATION_SUBS).updateOne(
+      { copayerId, txid },
+      { $setOnInsert: { ...txConfirmationSub, _id: `trx:sub:${copayerId}:${txid}` } },
+      { w: 1, upsert: true },
+      (err, result) => {
+        if (isDuplicateKey(err)) return cb(null, false);
+        if (err) return cb(err);
+        return cb(null, result.upsertedCount > 0);
+      }
+    );
+  }
+
+  /** The copayer's active sub for txid, if any. */
+  fetchActiveTxConfirmationSub(copayerId: string, txid: string, cb: (err?, sub?) => void) {
+    this.db.collection(collections.TX_CONFIRMATION_SUBS).findOne({ copayerId, txid, isActive: true }, cb);
+  }
+
+  /**
+   * TRX: stores a notification once, under a fixed key as its _id: a monitor that redelivers it, or another
+   * monitor handling the same event, finds it stored. Acknowledged (w: 1). cb(err, stored): false if it was.
+   */
+  storeTrxNotificationOnce(notification, key: string, cb: (err?, stored?: boolean) => void) {
+    this.db.collection(collections.NOTIFICATIONS).insertOne({ ...notification, _id: key }, { w: 1 }, err => {
+      if (isDuplicateKey(err)) return cb(null, false);
+      if (err) return cb(err);
+      return cb(null, true);
+    });
+  }
+
+  /** Deactivates the copayer's active sub for txid, atomically; cb(err, the sub as it was) or null if none was active. */
+  takeActiveTxConfirmationSub(copayerId: string, txid: string, cb: (err?, sub?) => void) {
+    this.db.collection(collections.TX_CONFIRMATION_SUBS).findOneAndUpdate(
+      { copayerId, txid, isActive: true },
+      { $set: { isActive: false } },
+      { w: 1, returnOriginal: true },
+      (err, result) => {
+        if (err) return cb(err);
+        return cb(null, result?.value || null);
+      }
     );
   }
 
