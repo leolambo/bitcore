@@ -9,6 +9,7 @@ import { MaticDeriver } from './matic';
 import { OpDeriver } from './op';
 import { Paths } from './paths';
 import { SolDeriver } from './sol';
+import { TrxDeriver } from './trx';
 import { XrpDeriver } from './xrp';
 import type { IDeriver } from '../types/derivation';
 
@@ -24,7 +25,8 @@ const derivers: { [chain: string]: IDeriver } = {
   BASE: new BaseDeriver(),
   OP: new OpDeriver(),
   ARC: new EthDeriver(),
-  SOL: new SolDeriver()
+  SOL: new SolDeriver(),
+  TRX: new TrxDeriver()
 };
 
 export class DeriverProxy {

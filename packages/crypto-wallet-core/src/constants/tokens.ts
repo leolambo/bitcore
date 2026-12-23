@@ -222,6 +222,16 @@ export const SOL_TOKEN_OPTS = {
   },
 };
 
+// TRC-20 tokens, keyed by their Base58 contract address (case-sensitive)
+export const TRX_TOKEN_OPTS = {
+  'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t': {
+    name: 'Tether USD',
+    symbol: 'USDT',
+    decimals: 6,
+    address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'
+  }
+};
+
 export const TOKEN_OPTS = {
   ETH_TOKEN_OPTS,
   MATIC_TOKEN_OPTS,
@@ -229,5 +239,6 @@ export const TOKEN_OPTS = {
   BASE_TOKEN_OPTS,
   OP_TOKEN_OPTS,
   ARC_TOKEN_OPTS,
-  SOL_TOKEN_OPTS
+  SOL_TOKEN_OPTS,
+  TRX_TOKEN_OPTS
 };

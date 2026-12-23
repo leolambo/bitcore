@@ -136,6 +136,34 @@ describe('V8', () => {
       });
     });
 
+    // bitcore-node answers 200 and appends this marker when the upstream fails after the first row. Taking
+    // the rows before it as the full history would let the history cache skip the rest for good.
+    it('should fail on the mid-stream error marker instead of returning partial history', (done) => {
+      class Truncated {
+        listTransactions() {
+          return Readable.from([
+            '{ "txid": "txid1", "category": "receive", "satoshis": 5, "height": 123, "blockTime": "' + t + '" }\n',
+            '{"error": "An error occurred during data stream"}'
+          ]);
+        }
+      }
+      const be = new V8({
+        chain: 'trx',
+        network: 'livenet',
+        url: 'http://dummy/',
+        apiPrefix: 'dummyPath',
+        userAgent: 'testAgent',
+        client: Truncated as any,
+      });
+
+      be.getTransactions(wallet as any, 0, (err, txs) => {
+        should.exist(err);
+        err.message.should.match(/error occurred during data stream/);
+        should.not.exist(txs);
+        return done();
+      });
+    });
+
   });
 
   describe('#getAddressUtxos', () => {
@@ -294,6 +322,130 @@ describe('V8', () => {
         err.message.should.equal('boom');
         should.not.exist(fee);
         return done();
+      });
+    });
+  });
+
+  describe('#getBlockchainHeight', () => {
+    const makeBE = (get: sinon.SinonStub) => new V8({
+      chain: 'trx',
+      network: 'livenet',
+      url: 'http://dummy/',
+      apiPrefix: 'dummyPath',
+      userAgent: 'testAgent',
+      request: { get } as unknown as typeof request,
+    });
+    // Shape of bitcore-node's /block/tip: the block's API transform, with `time` as an ISO date
+    const tip = (extra = {}) => JSON.stringify({ chain: 'TRX', network: 'mainnet', height: 53590, hash: 'ab'.repeat(32), timeNormalized: '2026-11-07T12:58:36.000Z', ...extra });
+
+    it('should return the tip height, hash and block time in ms', (done) => {
+      const get = sinon.stub().resolves(tip({ time: '2026-11-07T12:58:33.000Z' }));
+      makeBE(get).getBlockchainHeight((err, height, hash, time) => {
+        should.not.exist(err);
+        height.should.equal(53590);
+        hash.should.equal('ab'.repeat(32));
+        time.should.equal(Date.parse('2026-11-07T12:58:33.000Z'));
+        get.firstCall.args[0].should.equal('http://dummy/dummyPath/TRX/mainnet/block/tip');
+        return done();
+      });
+    });
+
+    it('should leave the time out rather than guess when the tip has none or an unreadable one', (done) => {
+      const get = sinon.stub();
+      get.onFirstCall().resolves(tip());
+      get.onSecondCall().resolves(tip({ time: 'not a date' }));
+      const be = makeBE(get);
+      be.getBlockchainHeight((err, height, hash, time) => {
+        should.not.exist(err);
+        height.should.equal(53590);
+        should.not.exist(time);
+        be.getBlockchainHeight((err, _height, _hash, time) => {
+          should.not.exist(err);
+          should.not.exist(time);
+          return done();
+        });
+      });
+    });
+  });
+
+  describe('TRX fee data', () => {
+    const FROM = 'TT2EJzXYc2868EJDQgyDLYjh6QNb6MViHc';
+    const TO = 'TKcEU8ekq2ZoFzLSGFYCUY6aocJBX9X31b';
+    const makeBE = (get: sinon.SinonStub) => new V8({
+      chain: 'trx',
+      network: 'livenet',
+      url: 'http://dummy/',
+      apiPrefix: 'dummyPath',
+      userAgent: 'testAgent',
+      request: { get } as unknown as typeof request,
+    });
+
+    it('should get chain parameters', (done) => {
+      const params = { transactionFee: 1000, createAccountFee: 100000, createNewAccountFeeInSystemContract: 1000000, createNewAccountBandwidthRate: 1 };
+      const get = sinon.stub().resolves(JSON.stringify(params));
+      makeBE(get).getTrxChainParameters((err, res) => {
+        should.not.exist(err);
+        res.should.deep.equal(params);
+        get.firstCall.args[0].should.equal('http://dummy/dummyPath/TRX/mainnet/chainparameters');
+        return done();
+      });
+    });
+
+    it('should get sender resources and recipient activation', (done) => {
+      const body = { freeNetRemaining: 4700, stakedNetRemaining: 0, recipientActivated: false };
+      const get = sinon.stub().resolves(JSON.stringify(body));
+      makeBE(get).getTrxResources({ from: FROM, to: TO }, (err, res) => {
+        should.not.exist(err);
+        res.should.deep.equal(body);
+        get.firstCall.args[0].should.equal(`http://dummy/dummyPath/TRX/mainnet/resources/${FROM}?to=${TO}`);
+        return done();
+      });
+    });
+
+    it('should ask for sender resources alone without a recipient', (done) => {
+      const get = sinon.stub().resolves(JSON.stringify({ freeNetRemaining: 1, stakedNetRemaining: 2 }));
+      makeBE(get).getTrxResources({ from: FROM }, (err) => {
+        should.not.exist(err);
+        get.firstCall.args[0].should.equal(`http://dummy/dummyPath/TRX/mainnet/resources/${FROM}`);
+        return done();
+      });
+    });
+
+    it('should get the Energy quote inputs for a token transfer, with the exact amount', (done) => {
+      const TOKEN = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf';
+      const body = { energyUsed: 64285, energyPenalty: 0, stakedEnergyRemaining: 0, energyFee: 100, maxFeeLimit: 15000000000 };
+      const get = sinon.stub().resolves(JSON.stringify(body));
+      const amount = (2n ** 80n).toString();
+      makeBE(get).getTrxTokenTransferEnergy({ tokenAddress: TOKEN, from: FROM, to: TO, amount }, (err, res) => {
+        should.not.exist(err);
+        res.should.deep.equal(body);
+        get.firstCall.args[0].should.equal(`http://dummy/dummyPath/TRX/mainnet/token/${TOKEN}/transferenergy/${FROM}?to=${TO}&amount=${amount}`);
+        return done();
+      });
+    });
+
+    it('should refuse a token transfer amount that is not an exact decimal string, without a request', (done) => {
+      const get = sinon.stub().resolves('{}');
+      const be = makeBE(get);
+      be.getTrxTokenTransferEnergy({ tokenAddress: 'T', from: FROM, to: TO, amount: 1500000 as any }, (err) => {
+        should.exist(err);
+        err.message.should.match(/exact decimal string/);
+        get.called.should.equal(false);
+        return done();
+      });
+    });
+
+    it('should pass on request and parse errors', (done) => {
+      const get = sinon.stub();
+      get.onFirstCall().rejects(new Error('HTTP 500'));
+      get.onSecondCall().resolves('not json');
+      const be = makeBE(get);
+      be.getTrxChainParameters((err) => {
+        err.message.should.equal('HTTP 500');
+        be.getTrxResources({ from: FROM }, (err) => {
+          should.exist(err);
+          return done();
+        });
       });
     });
   });

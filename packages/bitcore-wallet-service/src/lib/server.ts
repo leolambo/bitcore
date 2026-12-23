@@ -57,6 +57,7 @@ import {
   Wallet
 } from './model';
 import { Storage } from './storage';
+import type { IHistoryAmounts } from '../types/chain';
 import type { ExternalServicesConfig } from '../types/externalservices';
 import type { GetAddressesOpts, UpgradeCheckOpts } from '../types/server';
 
@@ -78,6 +79,7 @@ const Bitcore_ = {
   doge: BitcoreDoge,
   ltc: BitcoreLtc,
   sol: Bitcore,
+  trx: Bitcore,
 };
 
 const {
@@ -692,6 +694,11 @@ export class WalletService implements IWalletService {
       if (!multisig && !opts.tssKeyId) {
         return cb(new ClientError('TSS key session id is required for this chain'));
       }
+    }
+
+    // TRX has neither multisig nor TSS signing yet. (SOL also reports no TSS support but is left as it was.)
+    if (opts.tssKeyId && opts.chain === Constants.CHAINS.TRX && !ChainService.supportsThresholdsig(opts.chain)) {
+      return cb(new ClientError('Threshold signature wallets are not supported for this chain'));
     }
 
     if (opts.tssKeyId) {
@@ -2198,6 +2205,12 @@ export class WalletService implements IWalletService {
         return cb(null, emptyBalance);
       }
 
+      // Only chains that declare a missing-explorer error pay for this extra lookup
+      const unsupported = ChainService.getMissingExplorerError(wallet.chain);
+      if (unsupported && !this._getBlockchainExplorer(wallet.chain, wallet.network)) {
+        return cb(unsupported);
+      }
+
       this.syncWallet(wallet, err => {
         if (err) return cb(err);
         return ChainService.getWalletBalance(this, wallet, opts, cb);
@@ -2451,6 +2464,13 @@ export class WalletService implements IWalletService {
           }
         }
 
+        // A level without a defaultValue (TRX) has nothing to fall back on: fail rather than invent a rate
+        const noRate = feeLevels.some(level => level.defaultValue == null &&
+          (err || getFeeLevel(feeSamples, level, level.nbBlocks, Defaults.FEE_LEVELS_FALLBACK).nbBlocks === null));
+        if (noRate) {
+          return cb(new ClientError('FEE_RATE_UNAVAILABLE', `No current ${opts.chain.toUpperCase()} fee rate is available from the explorer`));
+        }
+
         const values = feeLevels.map(level => {
           const result: {
             feePerKb?: number;
@@ -2539,7 +2559,7 @@ export class WalletService implements IWalletService {
           return new ClientError('Argument missing in output #' + (i + 1) + '.');
         }
 
-        if (!ChainService.checkValidTxAmount(wallet.chain, output)) {
+        if (!ChainService.checkValidTxAmount(wallet.chain, output, opts)) {
           return new ClientError('Invalid amount');
         }
 
@@ -2639,7 +2659,9 @@ export class WalletService implements IWalletService {
               excludeUnconfirmedUtxos: !!opts.excludeUnconfirmedUtxos,
               returnInputs: true,
               numSignatures: opts.numSignatures,
-              txType: opts.txType
+              txType: opts.txType,
+              // Chains whose fee depends on the recipient (TRX activation) quote for this one
+              toAddress: opts.outputs[0].toAddress
             },
             (err, info) => {
               if (err) return next(err);
@@ -3003,6 +3025,8 @@ export class WalletService implements IWalletService {
       cb,
       cb => {
         let changeAddress, feePerKb, gasPrice, gasLimit, fee, maxGasFee, priorityGasFee;
+        // Signed chain-specific fields come only from the chain, never from client opts
+        let chainCreateFields = {};
         this.getWallet({}, (err, wallet) => {
           if (err) return cb(err);
           if (!wallet.isComplete()) return cb(Errors.WALLET_NOT_COMPLETE);
@@ -3025,6 +3049,7 @@ export class WalletService implements IWalletService {
                   if (ChainService.isUTXOChain(wallet.chain)) return next();
                   this.getAddresses({ reverse: true, limit: 1, noChange: true }, (err, mainAddr) => {
                     if (err) return next(err);
+                    if (!mainAddr?.length) return next(new ClientError('Create a receive address before sending from this wallet'));
                     opts.from = mainAddr[0].address;
                     next();
                   });
@@ -3052,6 +3077,15 @@ export class WalletService implements IWalletService {
                   if (opts.sendMax) return next();
                   try {
                     changeAddress = await ChainService.getChangeAddress(this, wallet, opts);
+                  } catch (error) {
+                    return next(error);
+                  }
+                  return next();
+                },
+                async next => {
+                  try {
+                    chainCreateFields = await ChainService.getTxCreateFields(this, wallet, opts);
+                    Object.assign(opts, chainCreateFields);
                   } catch (error) {
                     return next(error);
                   }
@@ -3177,7 +3211,8 @@ export class WalletService implements IWalletService {
                       decimals: opts.decimals,
                       refreshOnPublish: opts.refreshOnPublish,
                       deferNonce: opts.deferNonce,
-                      flags: opts.flags
+                      flags: opts.flags,
+                      ...chainCreateFields
                     };
                     txp = TxProposal.create(txOpts);
                     next();
@@ -3304,6 +3339,7 @@ export class WalletService implements IWalletService {
           // Broadcasted proposals should not be published again. Only temporary or pending proposals can be published.
           if (txp.isBroadcasted()) return cb(Errors.TX_ALREADY_BROADCASTED);
           if (!txp.isTemporary() && txp.status !== 'pending') return cb(Errors.TX_NOT_PENDING);
+          if (txp.isExpired()) return cb(Errors.TX_EXPIRED);
 
           const copayer = wallet.getCopayer(this.copayerId);
 
@@ -3620,6 +3656,7 @@ export class WalletService implements IWalletService {
           const action = txp.actions.find(a => a.copayerId === this.copayerId);
           if (action) return cb(Errors.COPAYER_VOTED);
           if (!txp.isPending()) return cb(Errors.TX_NOT_PENDING);
+          if (txp.isExpired()) return cb(Errors.TX_EXPIRED);
 
           // Client-supplied nonce override
           if (opts.nonce != null && [...Object.keys(Constants.EVM_CHAINS), 'XRP'].includes(wallet.chain.toUpperCase())) {
@@ -3854,12 +3891,18 @@ export class WalletService implements IWalletService {
 
         if (txp.status == 'broadcasted') return cb(Errors.TX_ALREADY_BROADCASTED);
         if (txp.status != 'accepted') return cb(Errors.TX_NOT_ACCEPTED);
+        if (txp.isExpired()) return cb(Errors.TX_EXPIRED);
 
+        // A TRC-20 amount can be past 2^53, where txp.amount is rounded: confirm it exactly, with its token
+        const isTrxToken = txp.chain === Constants.CHAINS.TRX && !!txp.tokenAddress;
         const sub = TxConfirmationSub.create({
           copayerId: txp.creatorId,
           txid: txp.txid,
           walletId: txp.walletId,
-          amount: txp.amount,
+          amount: isTrxToken ? txp.getTotalAmountBigInt().toString() : txp.amount,
+          ...(isTrxToken ? { tokenAddress: txp.tokenAddress } : {}),
+          // TRX confirmations match subs by chain and network, not txid alone
+          ...(txp.chain === Constants.CHAINS.TRX ? { chain: txp.chain, network: wallet.network } : {}),
           isActive: true,
           isCreator: true
         });
@@ -4114,8 +4157,23 @@ export class WalletService implements IWalletService {
     });
   }
 
-  _normalizeTxHistory(walletId, txs: any[], dustThreshold, bcHeight, cb) {
+  /**
+   * @param amounts - The chain's amount policy for this history (ChainService.getHistoryAmounts). Without one,
+   *   amounts are JavaScript numbers, as they always were.
+   */
+  _normalizeTxHistory(walletId, txs: any[], dustThreshold, bcHeight, cb, amounts?: IHistoryAmounts) {
     if (!txs?.length) return cb(null, txs);
+
+    try {
+      for (const tx of txs) amounts?.check(tx);
+    } catch (err) {
+      return cb(err);
+    }
+    const absAmount = tx => (amounts ? amounts.abs(tx.satoshis) : Math.abs(tx.satoshis));
+    const sumOutputs = tx => amounts
+      ? amounts.sum(tx.outputs.map(o => o.amount))
+      : Math.abs(tx.outputs.reduce((sum, o) => sum += o.amount, 0)) || Math.abs(tx.satoshis);
+    const isDust = amount => (amounts ? amounts.isDust(amount, dustThreshold) : amount < dustThreshold);
 
     // console.log('[server.js.2915:txs:] IN NORMALIZE',txs); //TODO
 
@@ -4134,11 +4192,11 @@ export class WalletService implements IWalletService {
       //      return false;
 
       if (tx.category == 'receive') {
-        if (tx.satoshis < dustThreshold) return false;
+        if (isDust(tx.satoshis)) return false;
 
         const output = {
           address: tx.address,
-          amount: Math.abs(tx.satoshis)
+          amount: absAmount(tx)
         };
         if (seenReceive[tx.txid]) {
           seenReceive[tx.txid].outputs.push(output);
@@ -4152,7 +4210,7 @@ export class WalletService implements IWalletService {
       if (tx.category == 'send') {
         const output = {
           address: tx.address,
-          amount: Math.abs(tx.satoshis)
+          amount: absAmount(tx)
         };
         if (seenSend[tx.txid]) {
           seenSend[tx.txid].outputs.push(output);
@@ -4168,11 +4226,12 @@ export class WalletService implements IWalletService {
       if (tx.category == 'move' && !indexedSend[tx.txid]) {
         const output = {
           address: tx.address,
-          amount: Math.abs(tx.satoshis)
+          amount: absAmount(tx)
         };
 
         if (moves[tx.txid]) {
-          moves[tx.txid].outputs.push(output);
+          // An amount policy may keep amounts as strings
+          moves[tx.txid].outputs.push(output as typeof moves[string]['outputs'][number]);
           return false;
         } else {
           moves[tx.txid] = tx;
@@ -4237,7 +4296,7 @@ export class WalletService implements IWalletService {
           fees: tx.fee ?? (indexedFee[tx.txid] ? Math.abs(indexedFee[tx.txid].satoshis) : null),
           time: t,
           size: tx.size,
-          amount: 0,
+          amount: 0 as number | string,
           action: undefined,
           addressTo: undefined,
           outputs: undefined,
@@ -4260,19 +4319,19 @@ export class WalletService implements IWalletService {
         switch (tx.category) {
           case 'send':
             ret.action = 'sent';
-            ret.amount = Math.abs(tx.outputs.reduce((sum, o) => sum += o.amount, 0)) || Math.abs(tx.satoshis);
+            ret.amount = sumOutputs(tx);
             ret.addressTo = tx.outputs ? tx.outputs[0].address : null;
             ret.outputs = tx.outputs;
             break;
           case 'receive':
             ret.action = 'received';
             ret.outputs = tx.outputs;
-            ret.amount = Math.abs(tx.outputs.reduce((sum, o) => sum += o.amount, 0)) || Math.abs(tx.satoshis);
-            ret.dust = ret.amount < dustThreshold;
+            ret.amount = sumOutputs(tx);
+            ret.dust = isDust(ret.amount);
             break;
           case 'move':
             ret.action = 'moved';
-            ret.amount = Math.abs(tx.satoshis);
+            ret.amount = absAmount(tx);
             ret.addressTo = tx.outputs && tx.outputs.length ? tx.outputs[0].address : null;
             ret.outputs = tx.outputs;
             break;
@@ -4293,22 +4352,34 @@ export class WalletService implements IWalletService {
   }
 
   _getBlockchainHeight(chain, network, cb) {
+    this._getBlockchainTip(chain, network, (err, tip) => {
+      if (err) return cb(err);
+      return tip.cached ? cb(null, tip.height, tip.hash, true) : cb(null, tip.height, tip.hash);
+    });
+  }
+
+  /**
+   * The cached chain tip: height, hash and, when the explorer reports it, the block time in ms.
+   * Same cache entry as _getBlockchainHeight.
+   */
+  _getBlockchainTip(chain, network, cb: (err, tip?: { height: number; hash: string; time?: number; cached?: boolean }) => void) {
     const cacheKey = Storage.BCHEIGHT_KEY + ':' + chain + ':' + network;
     const cacheTime = Defaults.BLOCKHEIGHT_CACHE_TIME[chain.toLowerCase()] || Defaults.BLOCKHEIGHT_CACHE_TIME.default;
 
     this.storage.checkAndUseGlobalCache(cacheKey, cacheTime, (err, values) => {
       if (err) return cb(err);
 
-      if (values) return cb(null, values.current, values.hash, true);
+      if (values) return cb(null, { height: values.current, hash: values.hash, time: values.time, cached: true });
 
       values = {};
 
       const bc = this._getBlockchainExplorer(chain, network);
       if (!bc) return cb(new Error('Could not get blockchain explorer instance'));
-      bc.getBlockchainHeight((err, height, hash) => {
+      bc.getBlockchainHeight((err, height, hash, time) => {
         if (!err && height > 0) {
           values.current = height;
           values.hash = hash;
+          if (time !== undefined) values.time = time;
         } else {
           return cb(err || 'wrong height');
         }
@@ -4317,7 +4388,7 @@ export class WalletService implements IWalletService {
           if (err) {
             this.logw('Could not store bc height cache:', err);
           }
-          return cb(null, values.current, values.hash);
+          return cb(null, { height: values.current, hash: values.hash, time: values.time });
         });
       });
     });
@@ -4818,6 +4889,8 @@ export class WalletService implements IWalletService {
       wallet.tokenAddress = opts.tokenAddress;
       walletCacheKey = `${wallet.id}-${opts.tokenAddress}`;
     }
+    // How this history's amounts are read: decided by the wallet's chain and the requested token, not by its rows
+    const historyAmounts = ChainService.getHistoryAmounts(wallet.chain, { tokenAddress: opts.tokenAddress });
 
     if (opts.multisigContractAddress) {
       wallet.multisigContractAddress = opts.multisigContractAddress;
@@ -4902,7 +4975,7 @@ export class WalletService implements IWalletService {
 
               lastTxs = inTxs;
               return next();
-            });
+            }, historyAmounts);
           });
         },
         next => {

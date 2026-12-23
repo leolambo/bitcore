@@ -3,7 +3,8 @@ import {
   BitcoreLib as Bitcore,
   BitcoreLibCash,
   BitcoreLibDoge,
-  BitcoreLibLtc
+  BitcoreLibLtc,
+  Utils as CWCUtils
 } from '@bitpay-labs/crypto-wallet-core';
 import { singleton } from 'preconditions';
 import * as request from 'request-promise-native';
@@ -28,7 +29,8 @@ const Bitcore_ = {
   op: Bitcore,
   base: Bitcore,
   arc: Bitcore,
-  sol: Bitcore
+  sol: Bitcore,
+  trx: Bitcore
 };
 
 const { Constants, Defaults, Utils } = Common;
@@ -384,6 +386,10 @@ export class V8 {
           logger.error('[v8.js] Error at JSON.parse:' + e + ' Parsing:' + rawTx + ':');
           return cb(e);
         }
+        // bitcore-node's marker for an upstream failure after the first row: the history is incomplete
+        if (tx?.error && !tx.txid) {
+          return cb(new Error(`Incomplete transaction history: ${tx.error}`));
+        }
         // v8 field name differences
         if (tx.value) tx.amount = tx.satoshis / 1e8;
 
@@ -603,7 +609,8 @@ export class V8 {
       });
   }
 
-  getBlockchainHeight(cb) {
+  /** Tip height and hash, plus the block time in ms when the tip carries a readable one. */
+  getBlockchainHeight(cb: (err: Error | null, height?: number, hash?: string, time?: number) => void) {
     const url = this.baseUrl + '/block/tip';
 
     this.request
@@ -611,12 +618,55 @@ export class V8 {
       .then(ret => {
         try {
           ret = JSON.parse(ret);
-          return cb(null, ret.height, ret.hash);
+          const time = Date.parse(ret.time);
+          return cb(null, ret.height, ret.hash, Number.isFinite(time) ? time : undefined);
         } catch {
           return cb(new Error('Could not get height from block explorer'));
         }
       })
       .catch(cb);
+  }
+
+  /** TRX fee parameters (sun) from the node. */
+  getTrxChainParameters(cb: (err: Error | null, result?: any) => void) {
+    this._getJson(this.baseUrl + '/chainparameters', cb);
+  }
+
+  /** TRX bandwidth the sender can still use and, with a recipient, whether that account is activated. */
+  getTrxResources(opts: { from: string; to?: string }, cb: (err: Error | null, result?: any) => void) {
+    const query = opts.to ? '?to=' + encodeURIComponent(opts.to) : '';
+    this._getJson(this.baseUrl + '/resources/' + encodeURIComponent(opts.from) + query, cb);
+  }
+
+  /**
+   * What an Energy quote for a TRC-20 transfer needs: the Energy a simulated transfer of `amount` (exact base
+   * units, a decimal string) uses now, the sender's staked Energy left, and the Energy price and largest fee limit.
+   */
+  getTrxTokenTransferEnergy(
+    opts: { tokenAddress: string; from: string; to: string; amount: string },
+    cb: (err: Error | null, result?: any) => void
+  ) {
+    // Sent in the query, so only the decimal form; the same exact amounts the TRC-20 codec encodes
+    if (typeof opts.amount !== 'string' || CWCUtils.Trx.parseTokenAmount(opts.amount) === undefined) {
+      return cb(new Error('TRC-20 amount must be an exact decimal string of base units'));
+    }
+    const query = '?to=' + encodeURIComponent(opts.to) + '&amount=' + opts.amount;
+    this._getJson(this.baseUrl + '/token/' + encodeURIComponent(opts.tokenAddress) + '/transferenergy/' + encodeURIComponent(opts.from) + query, cb);
+  }
+
+  private _getJson(url: string, cb: (err: Error | null, result?: any) => void) {
+    this.request
+      .get(url, {})
+      .then(ret => {
+        let parsed;
+        try {
+          parsed = JSON.parse(ret);
+        } catch {
+          return cb(new Error(`Could not parse response from ${url}`));
+        }
+        return cb(null, parsed);
+      })
+      .catch(err => cb(err));
   }
 
   getTxidsInBlock(blockHash: string, cb) {
@@ -729,7 +779,8 @@ export class V8 {
     });
 
     blockSocket.on('block', data => {
-      return callbacks.onBlock(data.hash);
+      // The whole event too: TRX blocks carry the txids to confirm
+      return callbacks.onBlock(data.hash, data);
     });
 
     walletsSocket.on('connect', () => {

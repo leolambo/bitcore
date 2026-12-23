@@ -52,6 +52,7 @@ interface Errors<T> {
   TX_ALREADY_BROADCASTED: T;
   TX_CANNOT_CREATE: T;
   TX_CANNOT_REMOVE: T;
+  TX_EXPIRED: T;
   TX_MAX_SIZE_EXCEEDED: T;
   TX_NOT_ACCEPTED: T;
   TX_NOT_FOUND: T;
@@ -136,6 +137,7 @@ const errors: Errors<string> = {
   TX_ALREADY_BROADCASTED: 'The transaction proposal is already broadcasted',
   TX_CANNOT_CREATE: 'Cannot create TX proposal during backoff time',
   TX_CANNOT_REMOVE: 'Cannot remove this tx proposal during locktime',
+  TX_EXPIRED: 'The transaction proposal has expired; create a new one',
   TX_MAX_SIZE_EXCEEDED: 'TX exceeds maximum allowed size',
   TX_NOT_ACCEPTED: 'The transaction proposal is not accepted',
   TX_NOT_FOUND: 'Transaction proposal not found',

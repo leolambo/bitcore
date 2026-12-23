@@ -9,6 +9,7 @@ import {
   Web3
 } from '@bitpay-labs/crypto-wallet-core';
 import { singleton } from 'preconditions';
+import { checkTronTransfer } from './chain/trx';
 import { Constants, Utils } from './common';
 import { Credentials } from './credentials';
 import log from './log';
@@ -382,6 +383,10 @@ export class Verifier {
    * @param {Object} txp - the transaction proposal
    */
   static checkProposalAddresses(credentials, chain, txp) {
+    if (Constants.TRON_CHAINS.includes(chain)) {
+      // The TRX transfer policy lives with the chain (chain/trx)
+      return checkTronTransfer(credentials, txp);
+    }
     const isAccountChain = [
       ...Constants.EVM_CHAINS,
       ...Constants.SVM_CHAINS,

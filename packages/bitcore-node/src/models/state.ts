@@ -10,6 +10,12 @@ export interface IState {
       [network: string]: number;
     };
   };
+  // Last block whose TRX transfer events were signalled, by chain and network
+  trxNotifiedHeight?: {
+    [chain: string]: {
+      [network: string]: number;
+    };
+  };
   lastAddressSubscriptionUpdate?: {
     [chain: string]: {
       [network: string]: Date;
@@ -86,6 +92,21 @@ export class StateModel extends BaseModel<IState> {
       },
       { upsert: true }
     );
+  }
+
+  /** The last block whose TRX notification events were all signalled (modules/tron/p2p), if any. */
+  async getTrxNotifiedHeight(params: { chain: string; network: string }): Promise<number | undefined> {
+    const { chain, network } = params;
+    // from the primary: a stale checkpoint would signal blocks again
+    const state = await this.collection.findOne({}, { readPreference: 'primary' });
+    const height = state?.trxNotifiedHeight?.[chain]?.[network];
+    return Number.isSafeInteger(height) ? height : undefined;
+  }
+
+  // Not a sync height: it marks no initial sync complete
+  setTrxNotifiedHeight(params: { chain: string; network: string; height: number }) {
+    const { chain, network, height } = params;
+    return this.collection.updateOne({}, { $set: { [`trxNotifiedHeight.${chain}.${network}`]: height } }, { upsert: true });
   }
 
   setLastAddressSubscriptionUpdate(params: { chain: string; network: string; timestamp: Date }) {
