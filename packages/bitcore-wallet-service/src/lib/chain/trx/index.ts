@@ -63,6 +63,16 @@ const exactUnits = (x: unknown, what: string): bigint => {
 };
 
 /**
+ * The TRX a native proposal holds for its fee: its reserve (the most it can burn with no bandwidth quota left),
+ * or its fee for a proposal made without one.
+ */
+const heldFee = (txp): bigint => {
+  const fee = BigInt(txp.fee || 0);
+  const reserve = Number.isSafeInteger(txp.feeReserve) ? BigInt(txp.feeReserve) : 0n;
+  return reserve > fee ? reserve : fee;
+};
+
+/**
  * What a proposal sends, exactly, from its outputs: they keep the amounts as given (token amounts as digit
  * strings), while the proposal's own amount is a JavaScript number that rounds anything past 2^53.
  */
@@ -200,7 +210,7 @@ export class TrxChain implements IChain {
             const balance = exactSun(bcBalance?.balance, 'balance');
             const confirmed = exactSun(bcBalance?.confirmed, 'confirmed balance');
             // A token proposal holds TRX only for its fee; its amount is held in the token's own balance
-            const locked = exactSun(sumBig(live.flatMap(txp => (isTokenTransfer(txp) ? [txp.fee] : [txp.amount, txp.fee]))), 'locked amount');
+            const locked = exactSun(sumBig(live.flatMap(txp => (isTokenTransfer(txp) ? [txp.fee] : [txp.amount, heldFee(txp)]))), 'locked amount');
             result = {
               totalAmount: balance,
               totalConfirmedAmount: confirmed,
@@ -267,9 +277,10 @@ export class TrxChain implements IChain {
           };
           const bytes = this.bandwidth(sizing);
           const res = await this.resources(server, wallet, from, to);
+          // The no-quota reserve: bandwidth that would make it free now may be gone by broadcast
           const fee = to
-            ? this.feeFor(params, res, bytes, res.recipientActivated)
-            : Math.max(this.feeFor(params, res, bytes, true), this.feeFor(params, res, bytes, false));
+            ? this.noQuotaFee(params, bytes, res.recipientActivated)
+            : Math.max(this.noQuotaFee(params, bytes, true), this.noQuotaFee(params, bytes, false));
           return cb(null, { utxosBelowFee: 0, amountBelowFee: 0, amount: Math.max(0, available - fee), fee });
         } catch (err) {
           return cb(err);
@@ -298,8 +309,36 @@ export class TrxChain implements IChain {
    */
   async getTxCreateFields(server, wallet, opts) {
     const fields = await this.taposFields(server, wallet);
-    if (!isTokenTransfer(opts)) return fields;
-    return { ...fields, ...(await this.tokenTransferFields(server, wallet, opts, fields)) };
+    if (isTokenTransfer(opts)) return { ...fields, ...(await this.tokenTransferFields(server, wallet, opts, fields)) };
+    if (!Array.isArray(opts?.outputs)) return fields;
+    return { ...fields, ...(await this.nativeFeeFields(server, wallet, opts, fields)) };
+  }
+
+  /**
+   * A native transfer's fee, what it is expected to burn with the bandwidth it can use now, and its fee
+   * reserve, the most it can burn if none is left by broadcast (feeReserve): funds checks, pending holds and
+   * send max use the reserve, so a quota spent meanwhile cannot leave the transfer short.
+   */
+  private async nativeFeeFields(server, wallet, opts, tapos) {
+    const to = opts.outputs[0]?.toAddress;
+    const params = await this.chainParameters(server, wallet.chain, wallet.network);
+    const res = await this.resources(server, wallet, opts.from, to);
+    const bytes = this.bandwidth({ ...tapos, from: opts.from, outputs: opts.outputs });
+    return {
+      fee: this.feeFor(params, res, bytes, res.recipientActivated),
+      feeReserve: this.noQuotaFee(params, bytes, res.recipientActivated)
+    };
+  }
+
+  /**
+   * What a native transfer burns with no bandwidth quota at all: all of its bandwidth, or for an unactivated
+   * recipient the account creation plus the creation fee that staked bandwidth could otherwise have covered.
+   */
+  private noQuotaFee(params, bytes: number, recipientActivated: boolean): number {
+    if (!recipientActivated) {
+      return exactSun(BigInt(params.createNewAccountFeeInSystemContract) + BigInt(params.createAccountFee), 'fee');
+    }
+    return exactSun(BigInt(bytes) * BigInt(params.transactionFee), 'fee');
   }
 
   /**
@@ -411,6 +450,10 @@ export class TrxChain implements IChain {
       if (!Number.isSafeInteger(opts.fee) || opts.fee <= 0 || !Number.isSafeInteger(opts.feeLimit)) {
         throw new ClientError('TRC-20 fee is quoted when the proposal is created');
       }
+      return { fee: opts.fee };
+    }
+    // Quoted with its reserve when the proposal's fields were made (getTxCreateFields)
+    if (Number.isSafeInteger(opts.feeReserve) && Number.isSafeInteger(opts.fee)) {
       return { fee: opts.fee };
     }
     const to = opts.outputs?.[0]?.toAddress;
@@ -573,7 +616,7 @@ export class TrxChain implements IChain {
     }
     server.getBalance({ wallet }, (err, balance) => {
       if (err) return cb(err);
-      const needed = txp.getTotalAmountBigInt() + BigInt(txp.fee || 0);
+      const needed = txp.getTotalAmountBigInt() + heldFee(txp);
       if (BigInt(balance.totalAmount) < needed) return cb(Errors.INSUFFICIENT_FUNDS);
       if (BigInt(balance.availableAmount) < needed) return cb(Errors.LOCKED_FUNDS);
       return cb(this.checkTx(server, txp));

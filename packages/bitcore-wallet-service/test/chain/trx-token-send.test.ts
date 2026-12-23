@@ -138,8 +138,13 @@ describe('Chain TRX TRC-20 send', function() {
     });
 
     it('should leave native proposals without a fee limit', async () => {
-      const fields = await ChainService.getTxCreateFields(serverWith(explorer()), wallet, opts({ tokenAddress: undefined, outputs: [{ toAddress: TO, amount: 1 }] }));
-      fields.should.deep.equal(REF_FIELDS);
+      // A native quote also needs the recipient's activation state
+      const bc = { ...explorer(), getTrxResources: sinon.stub().callsArgWith(1, null, { ...RESOURCES, recipientActivated: true }) };
+      const fields = await ChainService.getTxCreateFields(serverWith(bc), wallet, opts({ tokenAddress: undefined, outputs: [{ toAddress: TO, amount: 1 }] }));
+      // Its reference block, and its bandwidth fee and reserve; no fee limit
+      fields.should.deep.include(REF_FIELDS);
+      should.not.exist((fields as any).feeLimit);
+      Object.keys(fields).sort().should.deep.equal([...Object.keys(REF_FIELDS), 'fee', 'feeReserve'].sort());
     });
 
     it('should refuse what it cannot quote: a transfer that would fail, too much Energy, no Energy provider', async () => {
