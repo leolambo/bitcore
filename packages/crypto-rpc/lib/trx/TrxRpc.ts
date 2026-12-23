@@ -10,6 +10,11 @@ export interface TrxRpcConfig {
   timeout?: number;
   /** Extra headers for every request, e.g. a provider API key */
   headers?: Record<string, string>;
+  /**
+   * Port of the node's solidity API (/walletsolidity/*), on the same protocol and host. java-tron serves it on
+   * its own port (8091 by default); without one, it is asked on port, as gateways serve both there.
+   */
+  solidityPort?: number | string;
   [key: string]: any;
 }
 
@@ -52,6 +57,18 @@ export interface TrxTokenTransfers {
   result: string | null;
   /** In log order; value is the exact amount in the token's smallest unit, as a decimal string */
   transfers: Array<{ from: string; to: string; value: string }>;
+}
+
+/** A transfer in a solidified block: native TRX (value in sun) or a TRC-20 token (value exact, in base units). */
+export type TrxBlockTransfer =
+  | { txid: string; from: string; to: string; value: number }
+  | { txid: string; tokenAddress: string; from: string; to: string; value: string };
+
+/** A solidified block's successful transfers, in block order and, within a transaction, in log order. */
+export interface TrxBlockTransfers extends TrxTip {
+  transfers: TrxBlockTransfer[];
+  /** Every transaction in the block, in order, with the account that sent it (null when its contract has none) */
+  transactions: Array<{ txid: string; owner: string | null }>;
 }
 
 // keccak256('Transfer(address,address,uint256)')
@@ -127,6 +144,34 @@ const MAX_TEXT_BYTES = 1024;
 
 const isWhole = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const isHex32 = (x: unknown): x is string => typeof x === 'string' && /^[0-9a-f]{64}$/i.test(x);
+// A contract address in a log: 20 bytes of hex, without TRON's 41 prefix
+const LOG_ADDRESS_HEX = /^[0-9a-f]{40}$/i;
+// An address in a block read without visible=true: 41 then 20 bytes of hex
+const PREFIXED_ADDRESS_HEX = /^41[0-9a-f]{40}$/i;
+
+/** A block's height, id and time, checked: the id starts with the 8-byte block number. */
+function blockTip(block: any): TrxTip {
+  const raw = block?.block_header?.raw_data || {};
+  const height = raw.number ?? 0;
+  if (!isWhole(height)) {
+    throw new Error('TRX node returned a block without a valid number');
+  }
+  if (!isHex32(block.blockID) || block.blockID.slice(0, 16).toLowerCase() !== height.toString(16).padStart(16, '0')) {
+    throw new Error('TRX node returned an invalid block id');
+  }
+  if (!isWhole(raw.timestamp)) {
+    throw new Error('TRX node returned a block without a block time');
+  }
+  return { height, hash: block.blockID.toLowerCase(), time: raw.timestamp };
+}
+
+/** A 41-prefixed hex address from a block (no visible=true) as Base58. */
+function hexToAddress(hex: unknown, txid: string): string {
+  if (typeof hex !== 'string' || !PREFIXED_ADDRESS_HEX.test(hex)) {
+    throw new Error(`TRX transaction ${txid} has an invalid address`);
+  }
+  return TronWeb.address.fromHex(hex.toLowerCase());
+}
 
 /**
  * Native TRX over a TRON full node's HTTP API (/wallet/*), through TronWeb's HTTP provider.
@@ -152,16 +197,30 @@ export class TrxRpc {
     // Rebuilt to apply the timeout and headers; TronWeb's fullHost option takes neither
     const provider = new this.tronWeb.providers.HttpProvider(fullHost, timeout, '', '', headers || {});
     this.tronWeb.setFullNode(provider);
-    this.tronWeb.setSolidityNode(provider);
+    const { solidityPort } = config;
+    this.tronWeb.setSolidityNode(solidityPort == null || solidityPort === ''
+      ? provider
+      : new this.tronWeb.providers.HttpProvider(`${protocol}://${host}:${solidityPort}`, timeout, '', '', headers || {}));
   }
 
   private async call(path: string, payload: object = {}, method: 'get' | 'post' = 'post'): Promise<any> {
+    return this.request(this.tronWeb.fullNode, 'wallet', path, payload, method);
+  }
+
+  /** The node's solidity API: only blocks enough block producers have confirmed that they can no longer change. */
+  private async callSolidity(path: string, payload: object = {}, opts: { list?: boolean } = {}): Promise<any> {
+    return this.request(this.tronWeb.solidityNode, 'walletsolidity', path, payload, 'post', opts);
+  }
+
+  private async request(node: any, api: string, path: string, payload: object, method: 'get' | 'post', opts: { list?: boolean } = {}): Promise<any> {
     let res: any;
     try {
-      res = await this.tronWeb.fullNode.request(`wallet/${path}`, payload, method);
+      res = await node.request(`${api}/${path}`, payload, method);
     } catch (err) {
       throw requestError(path, err);
     }
+    // A list answer (receipts of a block) is a JSON array, or {} when there are none
+    if (opts.list && Array.isArray(res)) return res;
     if (res == null || typeof res !== 'object' || Array.isArray(res)) {
       throw new Error(`TRX node returned an unexpected ${path} response`);
     }
@@ -342,19 +401,106 @@ export class TrxRpc {
 
   /** Latest block. hash is the TRON block id. */
   async getTip(): Promise<TrxTip> {
-    const block = await this.call('getnowblock');
-    const raw = block.block_header?.raw_data || {};
-    const height = raw.number ?? 0;
+    return blockTip(await this.call('getnowblock'));
+  }
+
+  /** Latest solidified block: it can no longer be reversed. */
+  async getSolidifiedTip(): Promise<TrxTip> {
+    return blockTip(await this.callSolidity('getnowblock'));
+  }
+
+  /**
+   * The successful transfers in a solidified block: native TransferContract transactions, and the TRC-20
+   * Transfer events (three topics: TRC-721 has four) of every transaction whose receipt is SUCCESS, with
+   * exact amounts; a zero-value Transfer moves nothing and is left out, and so is a Transfer-topic log that is
+   * not a well-formed TRC-20 Transfer (any contract can emit one). Errors on an answer it cannot read (block,
+   * transactions, receipts), so a caller never takes an incomplete block as complete.
+   */
+  async getSolidifiedBlockTransfers({ height }: { height: number }): Promise<TrxBlockTransfers> {
     if (!isWhole(height)) {
-      throw new Error('TRX node returned a block without a valid number');
+      throw new Error('Invalid TRX block height');
     }
-    if (!isHex32(block.blockID) || block.blockID.slice(0, 16).toLowerCase() !== height.toString(16).padStart(16, '0')) {
-      throw new Error('TRX node returned an invalid block id');
+    const block = await this.callSolidity('getblockbynum', { num: height });
+    if (!block.block_header) {
+      throw new Error(`TRX block ${height} is not solidified yet`);
     }
-    if (!isWhole(raw.timestamp)) {
-      throw new Error('TRX node returned a block without a block time');
+    const tip = blockTip(block);
+    if (tip.height !== height) {
+      throw new Error(`TRX node returned another block than ${height}`);
     }
-    return { height, hash: block.blockID.toLowerCase(), time: raw.timestamp };
+    const transactions = block.transactions ?? [];
+    let infos = await this.callSolidity('gettransactioninfobyblocknum', { num: height }, { list: true });
+    if (!Array.isArray(infos)) {
+      if (Object.keys(infos).length) throw new Error('TRX node returned an unexpected gettransactioninfobyblocknum response');
+      infos = [];
+    }
+    if (!Array.isArray(transactions)) {
+      throw new Error('TRX node returned an unexpected getblockbynum response');
+    }
+    const inBlock = new Set<string>();
+    for (const tx of transactions) {
+      if (!isHex32(tx?.txID)) throw new Error(`TRX block ${height} has a transaction without a valid id`);
+      inBlock.add(tx.txID.toLowerCase());
+    }
+    const receipts = new Map<string, any>();
+    for (const info of infos) {
+      const id = typeof info?.id === 'string' ? info.id.toLowerCase() : '';
+      if (!inBlock.has(id) || info.blockNumber !== height) {
+        throw new Error(`TRX node returned a receipt that is not of block ${height}`);
+      }
+      receipts.set(id, info);
+    }
+
+    const transfers: TrxBlockTransfer[] = [];
+    const owners: TrxBlockTransfers['transactions'] = [];
+    for (const tx of transactions) {
+      const txid = tx.txID.toLowerCase();
+      const contracts = tx.raw_data?.contract;
+      if (!Array.isArray(contracts) || contracts.length !== 1) {
+        throw new Error(`TRX transaction ${txid} does not have exactly one contract`);
+      }
+      const { type, parameter } = contracts[0] || {};
+      const owner = parameter?.value?.owner_address;
+      owners.push({ txid, owner: owner === undefined ? null : hexToAddress(owner, txid) });
+      if (type === 'TransferContract') {
+        if (tx.ret?.[0]?.contractRet !== 'SUCCESS') continue;
+        const value = parameter?.value || {};
+        if (!isWhole(value.amount) || value.amount === 0) {
+          throw new Error(`TRX transaction ${txid} has an amount that is not a whole number of sun`);
+        }
+        transfers.push({ txid, from: hexToAddress(value.owner_address, txid), to: hexToAddress(value.to_address, txid), value: value.amount });
+        continue;
+      }
+      if (type !== 'TriggerSmartContract') continue;
+      const info = receipts.get(txid);
+      if (!info) {
+        throw new Error(`TRX node returned no receipt for contract call ${txid}`);
+      }
+      if (info.receipt?.result !== 'SUCCESS') continue;
+      if (info.log !== undefined && !Array.isArray(info.log)) {
+        throw new Error(`TRX node returned an unexpected receipt for ${txid}`);
+      }
+      for (const log of info.log || []) {
+        const topics = log?.topics;
+        if (!Array.isArray(topics) || topics.length !== 3 || String(topics[0]).toLowerCase() !== TRANSFER_TOPIC) continue;
+        const [, from, to] = topics;
+        // Any contract can emit a log with the Transfer topic: one that does not decode as a TRC-20 Transfer
+        // moves no token, and is skipped rather than stop the whole block
+        if (typeof log.address !== 'string' || !LOG_ADDRESS_HEX.test(log.address) || !isHex32(log.data) || !isAddressWord(from) || !isAddressWord(to)) {
+          continue;
+        }
+        const value = BigInt('0x' + log.data);
+        if (value === 0n) continue;
+        transfers.push({
+          txid,
+          tokenAddress: TronWeb.address.fromHex('41' + log.address.toLowerCase()),
+          from: wordToAddress(from),
+          to: wordToAddress(to),
+          value: value.toString()
+        });
+      }
+    }
+    return { ...tip, transfers, transactions: owners };
   }
 
   /** Account balance in sun; an account that does not exist yet has none. */

@@ -4,6 +4,7 @@ import * as chai from 'chai';
 import 'chai/register-should';
 import sinon from 'sinon';
 import { ChainService } from '../../src/lib/chain';
+import { TxProposal } from '../../src/lib/model/txproposal';
 
 const should = chai.should();
 
@@ -162,6 +163,70 @@ describe('Chain TRX native send', function() {
       delete resources.recipientActivated;
       const err = await rejects(ChainService.getFee(serverWith(provider(resources)), wallet, { ...txpFields }));
       err.message.should.match(/resource/i);
+    });
+  });
+
+  // The fee is what the network is expected to burn now; the reserve is the most it can burn if every quota it
+  // counted on is gone by broadcast. Funds checks, pending holds and send max use the reserve.
+  describe('fee reserve', function() {
+    const activated = { recipientActivated: true, stakedNetRemaining: 0, freeNetRemaining: 0, publicNetRemaining: 0 };
+    const unactivated = { ...activated, recipientActivated: false };
+    const serverWithTip = bc => serverWith(bc, { _getBlockchainTip: (_c, _n, cb) => cb(null, TIP) });
+    const fields = resources => ChainService.getTxCreateFields(serverWithTip(provider(resources)), wallet, { from: FROM, outputs: [{ toAddress: TO, amount: AMOUNT }] });
+
+    it('should quote the fee and the no-quota reserve when the proposal is created', async () => {
+      (await fields(activated)).should.deep.include({ fee: BANDWIDTH * 1000, feeReserve: BANDWIDTH * 1000 });
+      (await fields({ ...activated, stakedNetRemaining: BANDWIDTH })).should.deep.include({ fee: 0, feeReserve: BANDWIDTH * 1000 });
+      (await fields({ ...activated, freeNetRemaining: 600, publicNetRemaining: 1e9 })).should.deep.include({ fee: 0, feeReserve: BANDWIDTH * 1000 });
+    });
+
+    it('should reserve the whole account creation for an unactivated recipient, staked bandwidth or not', async () => {
+      (await fields({ ...unactivated, stakedNetRemaining: BANDWIDTH })).should.deep.include({ fee: 1000000, feeReserve: 1100000 });
+      (await fields(unactivated)).should.deep.include({ fee: 1100000, feeReserve: 1100000 });
+    });
+
+    it('should keep the quote of creation for the proposal\'s fee, without asking the provider again', async () => {
+      const bc = provider(activated);
+      (await ChainService.getFee(serverWith(bc), wallet, { ...txpFields, fee: 0, feeReserve: 267000 })).should.deep.equal({ fee: 0 });
+      bc.getTrxResources.called.should.equal(false);
+    });
+
+    it('should keep the reserve on the stored proposal', () => {
+      const txp = TxProposal.create({ walletId: 'w1', creatorId: 'c1', chain: 'trx', coin: 'trx', network: 'livenet', walletM: 1, walletN: 1, outputs: [{ toAddress: TO, amount: AMOUNT }], fee: 0, feeReserve: 267000 } as any);
+      TxProposal.fromObj(JSON.parse(JSON.stringify(txp.toObject()))).feeReserve.should.equal(267000);
+    });
+
+    const select = (balance, fee, feeReserve?) => new Promise(resolve => trx.selectTxInputs(
+      serverWith(undefined, { getBalance: (_opts, cb) => cb(null, balance) }),
+      { ...txpFields, fee, feeReserve, getCurrentSignatures: () => [], getTotalAmountBigInt: () => BigInt(AMOUNT) } as any,
+      wallet,
+      {},
+      resolve
+    ));
+
+    it('should need the amount and the reserve, not just the expected fee', async () => {
+      (await select({ totalAmount: AMOUNT + 266999, availableAmount: AMOUNT + 266999 }, 0, 267000) as any).code.should.equal('INSUFFICIENT_FUNDS');
+      should.not.exist(await select({ totalAmount: AMOUNT + 267000, availableAmount: AMOUNT + 267000 }, 0, 267000));
+      // A proposal without one (made before) needs its fee, as before
+      should.not.exist(await select({ totalAmount: AMOUNT, availableAmount: AMOUNT }, 0));
+    });
+
+    it('should hold the reserve of a pending native proposal, and only the fee of a token one', done => {
+      const pending = fields => ({ isExpired: () => false, ...fields });
+      const server = serverWith({ getBalance: sinon.stub().callsArgWith(1, null, { balance: 5000000, confirmed: 5000000 }) }, {
+        getPendingTxs: (_opts, cb) => cb(null, [
+          pending({ amount: 1000000, fee: 0, feeReserve: 267000 }),
+          pending({ amount: 1000, fee: 1100000, feeReserve: 1100000 }),
+          pending({ amount: 2000, fee: 300000 }),
+          pending({ tokenAddress: 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf', amount: 5, fee: 8000000 })
+        ]),
+        storage: { fetchAddressesPage: (_w, _o, cb) => cb(null, []) }
+      });
+      ChainService.getWalletBalance(server, wallet, {}, (err, balance) => {
+        should.not.exist(err);
+        balance.should.include({ lockedAmount: 1267000 + 1101000 + 302000 + 8000000 });
+        done();
+      });
     });
   });
 
@@ -337,6 +402,16 @@ describe('Chain TRX native send', function() {
     it('should send everything but the exact fee to a known recipient', async () => {
       const info = await sendMax(activated, { toAddress: TO });
       info.should.include({ fee: (204 + 64) * 1000, amount: AVAILABLE - 268000 });
+    });
+
+    it('should hold back the no-quota reserve even when bandwidth would make the transfer free now', async () => {
+      const info = await sendMax({ ...activated, stakedNetRemaining: 1000, freeNetRemaining: 600, publicNetRemaining: 1e9 }, { toAddress: TO });
+      info.should.include({ fee: (204 + 64) * 1000, amount: AVAILABLE - 268000 });
+    });
+
+    it('should hold back the whole account creation for an unactivated recipient, staked bandwidth or not', async () => {
+      const info = await sendMax({ ...activated, recipientActivated: false, stakedNetRemaining: 1000 }, { toAddress: TO });
+      info.should.include({ fee: 1100000, amount: AVAILABLE - 1100000 });
     });
 
     it('should reserve enough for a regular or an activating transfer when the recipient is unknown', async () => {

@@ -573,6 +573,158 @@ describe('TRX RPC', function() {
     });
   });
 
+  describe('solidified blocks', function() {
+    const TOKEN = randomAddress();
+    const TOKEN2 = randomAddress();
+    const TRANSFER_TOPIC = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+    const hex20 = (base58: string) => TronWeb.address.toHex(base58).slice(2).toLowerCase();
+    const word = (x: string | bigint) => (typeof x === 'bigint' ? x.toString(16) : x).padStart(64, '0');
+    const transferLog = (token: string, from: string, to: string, value: bigint) =>
+      ({ address: hex20(token), topics: [TRANSFER_TOPIC, word(hex20(from)), word(hex20(to))], data: word(value) });
+    const HEIGHT = 1000;
+    const ID = (n: number) => n.toString(16).padStart(64, '0');
+    // As java-tron answers without visible=true: addresses as 41-prefixed hex
+    const native = (n: number, opts: { from?: string; to?: string; amount?: any; ret?: string; type?: string } = {}) => ({
+      txID: ID(n),
+      ret: [{ contractRet: opts.ret ?? 'SUCCESS' }],
+      raw_data: {
+        contract: [{
+          type: opts.type ?? 'TransferContract',
+          parameter: { value: { owner_address: TronWeb.address.toHex(opts.from ?? FROM), to_address: TronWeb.address.toHex(opts.to ?? TO), amount: opts.amount ?? 1_500_000 } }
+        }]
+      }
+    });
+    const call = (n: number) => native(n, { type: 'TriggerSmartContract' });
+    const info = (n: number, log: any[], result = 'SUCCESS', blockNumber = HEIGHT) => ({ id: ID(n), blockNumber, blockTimeStamp: 5000, receipt: { result }, log });
+    const block = (transactions: any[] | undefined, number = HEIGHT) =>
+      ({ blockID: number.toString(16).padStart(16, '0') + 'cd'.repeat(24), block_header: { raw_data: { number, timestamp: 5000 } }, ...(transactions ? { transactions } : {}) });
+    const serve = (b: any, infos: any) => {
+      routes['/walletsolidity/getblockbynum'] = [200, b];
+      routes['/walletsolidity/gettransactioninfobyblocknum'] = [200, infos];
+    };
+
+    describe('getSolidifiedTip', function() {
+      it('returns the latest solidified block from the solidity API', async function() {
+        routes['/walletsolidity/getnowblock'] = [200, block(undefined, 990)];
+        expect(await rpc().getSolidifiedTip()).to.deep.equal({ height: 990, hash: block(undefined, 990).blockID, time: 5000 });
+        expect(requests[0]).to.include({ method: 'POST', path: '/walletsolidity/getnowblock' });
+      });
+
+      it('asks the solidity API on solidityPort when one is set (java-tron serves it on its own port)', async function() {
+        routes['/walletsolidity/getnowblock'] = [200, block(undefined, 990)];
+        const split = new TrxRpc({ chain: 'TRX', protocol: 'http', host: '127.0.0.1', port: 1, solidityPort: port });
+        expect((await split.getSolidifiedTip()).height).to.equal(990);
+      });
+
+      it('rejects a block id that does not start with its number', async function() {
+        routes['/walletsolidity/getnowblock'] = [200, { ...block(undefined, 990), blockID: block(undefined, 991).blockID }];
+        await expectReject(rpc().getSolidifiedTip(), /block id/);
+      });
+    });
+
+    describe('getSolidifiedBlockTransfers', function() {
+      it('returns the block\'s successful native and TRC-20 transfers, in block and log order, with exact token amounts', async function() {
+        const big = 2n ** 80n + 7n;
+        serve(block([
+          native(1, { amount: 2_000_000 }),
+          native(2, { ret: 'REVERT' }),
+          native(3, { type: 'TransferAssetContract' }),
+          call(4),
+          call(5)
+        ]), [
+          info(1, []),
+          info(2, []),
+          info(3, []),
+          info(4, [
+            transferLog(TOKEN, FROM, TO, big),
+            // TRC-721 Transfer: same signature, the token id as a fourth topic
+            { address: hex20(TOKEN2), topics: [TRANSFER_TOPIC, word(hex20(FROM)), word(hex20(TO)), word(9n)], data: '' },
+            { address: hex20(TOKEN2), topics: ['aa'.repeat(32), word(hex20(FROM)), word(hex20(TO))], data: word(1n) },
+            transferLog(TOKEN, FROM, TO, 0n),
+            transferLog(TOKEN2, TO, FROM, 3n)
+          ]),
+          info(5, [transferLog(TOKEN, FROM, TO, 5n)], 'REVERT')
+        ]);
+        expect(await rpc().getSolidifiedBlockTransfers({ height: HEIGHT })).to.deep.equal({
+          height: HEIGHT,
+          hash: block([]).blockID,
+          time: 5000,
+          transfers: [
+            { txid: ID(1), from: FROM, to: TO, value: 2_000_000 },
+            { txid: ID(4), tokenAddress: TOKEN, from: FROM, to: TO, value: big.toString() },
+            { txid: ID(4), tokenAddress: TOKEN2, from: TO, to: FROM, value: '3' }
+          ],
+          // Every transaction and the account that sent it, failed ones and other contracts included
+          transactions: [1, 2, 3, 4, 5].map(n => ({ txid: ID(n), owner: FROM }))
+        });
+        expect(requests.map(r => [r.path, r.body])).to.deep.equal([
+          ['/walletsolidity/getblockbynum', { num: HEIGHT }],
+          ['/walletsolidity/gettransactioninfobyblocknum', { num: HEIGHT }]
+        ]);
+      });
+
+      it('lists a transaction without an owner (some system contracts) with none', async function() {
+        const tx = call(4);
+        delete (tx.raw_data.contract[0].parameter.value as any).owner_address;
+        serve(block([tx]), [info(4, [])]);
+        expect((await rpc().getSolidifiedBlockTransfers({ height: HEIGHT })).transactions).to.deep.equal([{ txid: ID(4), owner: null }]);
+      });
+
+      it('skips a log that is not a well-formed TRC-20 Transfer, from any contract, and keeps the block\'s real transfers', async function() {
+        // Any contract can emit a log with the Transfer topic; one that does not decode is not a TRC-20 transfer
+        serve(block([call(4)]), [info(4, [
+          { ...transferLog(TOKEN, FROM, TO, 1n), data: word(1n) + word(2n) },
+          { ...transferLog(TOKEN, FROM, TO, 1n), topics: [TRANSFER_TOPIC, 'ff'.repeat(32), word(hex20(TO))] },
+          { ...transferLog(TOKEN, FROM, TO, 1n), address: 'zz' },
+          { ...transferLog(TOKEN, FROM, TO, 1n), data: 'not hex' },
+          transferLog(TOKEN, FROM, TO, 7n)
+        ])]);
+        const res = await rpc().getSolidifiedBlockTransfers({ height: HEIGHT });
+        expect(res.transfers).to.deep.equal([{ txid: ID(4), tokenAddress: TOKEN, from: FROM, to: TO, value: '7' }]);
+      });
+
+      it('returns no transfers for an empty block', async function() {
+        serve(block(undefined), []);
+        expect((await rpc().getSolidifiedBlockTransfers({ height: HEIGHT })).transfers).to.deep.equal([]);
+        serve(block(undefined), {});
+        expect((await rpc().getSolidifiedBlockTransfers({ height: HEIGHT })).transfers).to.deep.equal([]);
+      });
+
+      it('rejects a height that is not a whole number, without asking the node', async function() {
+        for (const height of [-1, 1.5, NaN, '5' as any]) {
+          await expectReject(rpc().getSolidifiedBlockTransfers({ height }), /height/);
+        }
+        expect(requests).to.have.length(0);
+      });
+
+      const failures: Array<[string, () => void, RegExp]> = [
+        ['a block the solidity API does not have yet', () => serve({}, []), /not solidified/],
+        ['another block than asked for', () => serve(block([], HEIGHT + 1), []), /another block/],
+        ['a native amount that is not a safe whole number of sun', () => serve(block([native(1, { amount: 2 ** 53 })]), [info(1, [])]), /amount/],
+        ['a transaction with more than one contract', () => {
+          const tx = native(1);
+          tx.raw_data.contract.push(tx.raw_data.contract[0]);
+          serve(block([tx]), [info(1, [])]);
+        }, /one contract/],
+        ['a transaction with an owner that is not an address', () => {
+          const tx = call(4);
+          (tx.raw_data.contract[0].parameter.value as any).owner_address = 'zz';
+          serve(block([tx]), [info(4, [])]);
+        }, /invalid address/],
+        ['a contract call without its receipt', () => serve(block([call(4)]), []), /receipt/],
+        ['a receipt of another block', () => serve(block([call(4)]), [info(4, [], 'SUCCESS', HEIGHT - 1)]), /receipt/],
+        ['a receipt of a transaction not in the block', () => serve(block([call(4)]), [info(4, []), info(9, [])]), /receipt/],
+        ['receipts that are not a list', () => serve(block([call(4)]), 'nope'), /unexpected/]
+      ];
+      for (const [name, setup, message] of failures) {
+        it(`rejects ${name}`, async function() {
+          setup();
+          await expectReject(rpc().getSolidifiedBlockTransfers({ height: HEIGHT }), message);
+        });
+      }
+    });
+  });
+
   describe('provider failures', function() {
     const ACCOUNT = '/wallet/getaccount';
 

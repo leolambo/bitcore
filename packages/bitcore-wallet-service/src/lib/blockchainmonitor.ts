@@ -3,6 +3,7 @@ import 'source-map-support/register';
 import preconditions from 'preconditions';
 import { BlockChainExplorer } from './blockchainexplorer';
 import { ChainService } from './chain/index';
+import { trxTokenOpts } from './chain/trx';
 import { Common } from './common';
 import { Utils } from './common/utils';
 import { Lock } from './lock';
@@ -18,6 +19,10 @@ const $ = preconditions.singleton();
 const Constants = Common.Constants;
 const EVM_TX_CONFIRMATION_SUB_MAX_AGE_SECONDS = 60 * 60;
 const EVM_TX_CONFIRMATION_CHECK_CONCURRENCY = 5;
+// A TRON transaction id as bitcore-node signals it: 32 bytes of lowercase hex
+const TRX_TXID = /^[0-9a-f]{64}$/;
+const isTrxTxidList = (txids: unknown): txids is string[] =>
+  Array.isArray(txids) && txids.every(txid => typeof txid === 'string' && TRX_TXID.test(txid));
 
 const throttle = (fn: (bcmContext: any, chain: string, network: string, hash: string) => void) => {
   let lastCalled = 0;
@@ -37,6 +42,9 @@ const throttle = (fn: (bcmContext: any, chain: string, network: string, hash: st
 };
 
 type throttledNewBlocksFnType = (bcmContext: any, chain: string, network: string, hash: string) => void;
+const throttledNewBlockNotices = throttle((bcmContext, chain, network, hash) => {
+  bcmContext._notifyNewBlock(chain, network, hash);
+}) as throttledNewBlocksFnType;
 const throttledNewBlocks = throttle((bcmContext, chain, network, hash) => {
   bcmContext._notifyNewBlock(chain, network, hash);
   bcmContext._handleTxConfirmations(chain, network, hash);
@@ -72,6 +80,8 @@ export class BlockchainMonitor {
   Nix: number;
   lastTx: Array<string>;
   evmTxConfirmationChecks = new Set<string>();
+  // TRX transfers whose incoming payment is being processed, by txid:address:token
+  trxInFlight = new Set<string>();
 
   start(opts: Options, cb: (err?: Error) => void) {
     opts = opts || {};
@@ -208,6 +218,8 @@ export class BlockchainMonitor {
     if (!data) return;
     const out = data.out;
     if (!out || !out.address || out.address.length < 10) return;
+    // TRX has its own path: transfers come from solidified blocks, delivered at least once
+    if (chain.toLowerCase() === Constants.CHAINS.TRX) return this._handleTrxIncomingPayment(chain, network, data);
 
     // For evm chains, amount = 0 is ok, repeating addr payments are ok (no change).
     if (!Constants.EVM_CHAINS[chain.toUpperCase()]) {
@@ -315,9 +327,10 @@ export class BlockchainMonitor {
     this._storeAndBroadcastNotification(notification, () => {});
   }
 
-  _handleTxConfirmations(chain, network, hash) {
+  _handleTxConfirmations(chain, network, hash, block?) {
     if (!ChainService.notifyConfirmations(chain, network)) return;
     if (Constants.EVM_CHAINS[chain.toUpperCase()]) return this._handleEvmTxConfirmations(chain, network);
+    if (chain.toLowerCase() === Constants.CHAINS.TRX) return this._handleTrxTxConfirmations(chain, network, hash, block);
 
     const processTriggeredSub = (sub, cb) => {
       logger.debug('New tx confirmation ' + sub.txid);
@@ -369,6 +382,168 @@ export class BlockchainMonitor {
         });
         txSub = await stream.next();
       }
+    });
+  }
+
+  /**
+   * TRX: bitcore-node signals each solidified block, which is final, with the txids in it that registered
+   * addresses sent or received in. Each active subscription to one of them for TRX on this network is
+   * confirmed once (_confirmTrxSub). A block event without a valid txid list confirms nothing.
+   */
+  _handleTrxTxConfirmations(chain, network, hash, block?) {
+    const txids = block?.txids;
+    if (!isTrxTxidList(txids)) {
+      logger.warn(`No valid txids in ${chain}/${network} block ${hash}: nothing confirmed`);
+      return;
+    }
+    if (!txids.length) return;
+    (async () => {
+      const stream = this.storage.streamActiveTxConfirmationSubs(null, txids);
+      let sub = await stream.next();
+      while (sub != null) {
+        this._confirmTrxSub(sub.copayerId, sub.txid, chain, network, err => {
+          if (err) logger.error('Could not confirm a %o/%o tx confirmation sub: %o', chain, network, err.message);
+        });
+        sub = await stream.next();
+      }
+    })().catch(err => logger.error('Could not process %o/%o tx confirmations: %o', chain, network, err?.message || err));
+  }
+
+  /**
+   * Whether a confirmation subscription is for TRX on this network: from the sub when it says (incoming
+   * payments, TRX broadcasts), otherwise from its wallet (the subscribe API stores none). A txid alone is not
+   * enough to tell chains apart.
+   */
+  _isTrxSubOn(sub, chain: string, network: string, cb: (err?, isOn?: boolean) => void) {
+    if (sub.chain) return cb(null, sub.chain === chain && sub.network === network);
+    this.storage.fetchWallet(sub.walletId, (err, wallet) => {
+      if (err) return cb(err);
+      return cb(null, !!wallet && wallet.chain === chain && wallet.network === network);
+    });
+  }
+
+  /**
+   * Confirms the copayer's active TRX sub for a txid once, as stored (an explicit sub keeps its isCreator and
+   * amount). The TxConfirmation is written first, under a key fixed by copayer and txid, then the sub is
+   * deactivated atomically, and only the monitor that deactivated it publishes it. A crash or failure in
+   * between leaves the sub active, and the next block or redelivery finishes it without a second notification.
+   */
+  _confirmTrxSub(copayerId: string, txid: string, chain: string, network: string, cb: (err?) => void) {
+    this.storage.fetchActiveTxConfirmationSub(copayerId, txid, (err, sub) => {
+      if (err || !sub) return cb(err);
+      this._isTrxSubOn(sub, chain, network, (err, isOn) => {
+        if (err || !isOn) return cb(err);
+        const notification = Notification.create({
+          type: 'TxConfirmation',
+          walletId: sub.walletId,
+          creatorId: sub.copayerId,
+          isCreator: sub.isCreator,
+          data: { txid: sub.txid, chain, network, amount: sub.amount, tokenAddress: sub.tokenAddress }
+        });
+        this.storage.storeTrxNotificationOnce(notification, `trx:conf:${network}:${sub.walletId}:${copayerId}:${txid}`, err => {
+          if (err) return cb(err);
+          this.storage.takeActiveTxConfirmationSub(copayerId, txid, (err, taken) => {
+            if (err) return cb(err);
+            if (taken) this.messageBroker.send(notification);
+            return cb();
+          });
+        });
+      });
+    });
+  }
+
+  /**
+   * A TRX transfer to a wallet address, from a solidified block. bitcore-node delivers it at least once, so:
+   * - a delivery in flight holds back the same transfer, and is let go if it fails, so a redelivery is taken;
+   * - the NewIncomingTx is stored once (acknowledged, under a key fixed by wallet and transfer) before it is
+   *   published, and a transfer is remembered as done only then;
+   * - the payment is final already, so its confirmation follows at once, and also when the notice was stored
+   *   before (a crash before its confirmation is resumed by the redelivery).
+   */
+  _handleTrxIncomingPayment(chain, network, data) {
+    const out = data.out;
+    const key = `${network}:${data.txid}:${out.address}:${out.tokenAddress || ''}`;
+    if (this.trxInFlight.has(key) || this.lastTx.indexOf(key) >= 0) {
+      logger.debug(`The incoming transfer ${key} is being or was processed`);
+      return;
+    }
+    this.trxInFlight.add(key);
+    const failed = (what: string, err?) => {
+      this.trxInFlight.delete(key);
+      logger.error(`Could not ${what} for incoming ${chain}/${network} transfer ${key}: %o`, err?.message || err);
+    };
+    const done = () => {
+      this.trxInFlight.delete(key);
+      this.lastTx[this.Nix++] = key;
+      if (this.Nix >= this.N) this.Nix = 0;
+    };
+
+    // BWS stores TRON addresses off livenet with the network appended
+    const stored = { address: out.address };
+    ChainService.addressToStorageTransform(chain, network, stored);
+    this.storage.fetchAddressByChain(chain, stored.address, (err, address) => {
+      if (err) return failed('read its address', err);
+      if (!address || address.isChange) {
+        done();
+        return this._handleThirdPartyBroadcasts(chain, network, data, null);
+      }
+      const walletId = address.walletId;
+      const notification = Notification.create({
+        type: 'NewIncomingTx',
+        data: {
+          txid: data.txid,
+          address: out.address,
+          amount: out.amount,
+          tokenAddress: out.tokenAddress,
+          multisigContractAddress: out.multisigContractAddress,
+          network
+        },
+        walletId
+      });
+      this.storage.storeTrxNotificationOnce(notification, `trx:in:${walletId}:${key}`, (err, isNew) => {
+        if (err) return failed('store its notice', err);
+        if (isNew) this.messageBroker.send(notification);
+        this._confirmTrxIncoming(chain, network, walletId, data, err => {
+          if (err) return failed('confirm it', err);
+          done();
+        });
+      });
+    });
+  }
+
+  /**
+   * Subscribes the wallet's copayers to a TRX payment (livenet; native or a supported token) and confirms it.
+   * A sub the copayer already has, explicit or confirmed, is kept as it is.
+   */
+  _confirmTrxIncoming(chain, network, walletId, data, cb: (err?) => void) {
+    const out = data.out;
+    if (Utils.getNetworkType(network) === 'testnet') return cb();
+    // TRX token addresses are Base58 and case-sensitive: supported ones match exactly
+    if (out.tokenAddress && !trxTokenOpts(out.tokenAddress)) return cb();
+    this.storage.fetchWallet(walletId, (err, wallet) => {
+      if (err) return cb(err);
+      if (!wallet) return cb();
+      async.eachSeries(
+        wallet.copayers || [],
+        (c, next) => {
+          const sub = TxConfirmationSub.create({
+            copayerId: c.id,
+            walletId,
+            txid: data.txid,
+            amount: out.amount,
+            isCreator: false,
+            chain,
+            network,
+            tokenAddress: out.tokenAddress
+          });
+          this.storage.storeTrxTxConfirmationSubIfAbsent(sub, err => {
+            if (err) return next(err);
+            if (!ChainService.notifyConfirmations(chain, network)) return next();
+            this._confirmTrxSub(c.id, data.txid, chain, network, next);
+          });
+        },
+        cb
+      );
     });
   }
 
@@ -443,13 +618,24 @@ export class BlockchainMonitor {
     );
   }
 
-  _handleNewBlock(chain, network, hash) {
+  _handleNewBlock(chain, network, hash, block?) {
     // clear height cache.
     const cacheKey = Storage.BCHEIGHT_KEY + ':' + chain + ':' + network;
     this.storage.clearGlobalCache(cacheKey, () => {});
 
     if (chain == 'xrp') {
       return;
+    }
+
+    // TRX confirms from each block's own txids, so every block is handled, throttled or not
+    if (chain == Constants.CHAINS.TRX) {
+      this._handleTxConfirmations(chain, network, hash, block);
+      // A block bitcore-node replays to a reconnecting monitor was announced when it was new
+      if (block?.replayed) return;
+      if (this.getChainThrottleSetting(chain, network) > 0) {
+        return throttledNewBlockNotices(this, chain, network, hash);
+      }
+      return this._notifyNewBlock(chain, network, hash);
     }
 
     if (this.getChainThrottleSetting(chain, network) > 0) {

@@ -218,6 +218,8 @@ export const Constants = {
   ARC_TOKEN_OPTS: CWC.Constants.ARC_TOKEN_OPTS,
   ARC: CWC.Constants.ARC,
   SOL_TOKEN_OPTS: CWC.Constants.SOL_TOKEN_OPTS,
+  // Keyed by Base58 contract address, which is case-sensitive; config.trx.supportedTokens adds to it
+  TRX_TOKEN_OPTS: CWC.Constants.TRX_TOKEN_OPTS,
 
   BITPAY_CONTRACTS: {
     MULTISEND: 'MULTISEND'

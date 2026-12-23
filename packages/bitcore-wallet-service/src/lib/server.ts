@@ -3893,11 +3893,16 @@ export class WalletService implements IWalletService {
         if (txp.status != 'accepted') return cb(Errors.TX_NOT_ACCEPTED);
         if (txp.isExpired()) return cb(Errors.TX_EXPIRED);
 
+        // A TRC-20 amount can be past 2^53, where txp.amount is rounded: confirm it exactly, with its token
+        const isTrxToken = txp.chain === Constants.CHAINS.TRX && !!txp.tokenAddress;
         const sub = TxConfirmationSub.create({
           copayerId: txp.creatorId,
           txid: txp.txid,
           walletId: txp.walletId,
-          amount: txp.amount,
+          amount: isTrxToken ? txp.getTotalAmountBigInt().toString() : txp.amount,
+          ...(isTrxToken ? { tokenAddress: txp.tokenAddress } : {}),
+          // TRX confirmations match subs by chain and network, not txid alone
+          ...(txp.chain === Constants.CHAINS.TRX ? { chain: txp.chain, network: wallet.network } : {}),
           isActive: true,
           isCreator: true
         });

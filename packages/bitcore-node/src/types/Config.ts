@@ -88,6 +88,15 @@ export interface ISVMNetworkConfig extends INetworkConfig {
 export interface ITRXNetworkConfig extends INetworkConfig {
   provider?: IProvider; // TRON full node HTTP API. Required: there is no default endpoint
   indexedProviderRouting?: IMultiProviderConfig[]; // Indexed history (TronGrid); credentials live under config.externalProviders
+  // Opt-in producer of incoming transfer events, from solidified blocks (modules/tron/p2p)
+  notifications?: {
+    enabled?: boolean;
+    // The node to read solidified blocks from (with solidityPort when its solidity API has its own port).
+    // Required, never the network provider: every block costs two calls
+    provider?: IProvider & { solidityPort?: number | string };
+    pollIntervalMs?: number; // default 3000, at least 1000
+    maxBlocksPerPass?: number; // default 20, 1 to 100
+  };
 }
 
 export interface ConfigType {

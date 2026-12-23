@@ -1,5 +1,7 @@
 import { BitcoreLib, Deriver, Transactions, Utils, Validation } from '@bitpay-labs/crypto-wallet-core';
+import config from '../../../config';
 import { IChain, IHistoryAmounts } from '../../../types/chain';
+import { Common } from '../../common';
 import { Defaults } from '../../common/defaults';
 import { ClientError } from '../../errors/clienterror';
 import { Errors } from '../../errors/errordefinitions';
@@ -19,6 +21,8 @@ const TRC20_ENERGY_MARGIN_PERCENT = 20;
 
 const isNonNegativeInteger = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const sumBig = (xs: Array<number | string | bigint | undefined>) => xs.reduce<bigint>((sum, x) => sum + BigInt(x || 0), 0n);
+// A transaction id: 32 bytes of hex
+const TXID_HEX = /^[0-9a-fA-F]{64}$/;
 // A whole number in decimal, optionally negative: no space, fraction, exponent or prefix
 const INTEGER_DIGITS = /^-?\d+$/;
 /** x as a bigint if it is a safe integer, a bigint or a digit string; undefined if it is anything else. */
@@ -63,10 +67,44 @@ const exactUnits = (x: unknown, what: string): bigint => {
 };
 
 /**
+ * The TRX a native proposal holds for its fee: its reserve (the most it can burn with no bandwidth quota left),
+ * or its fee for a proposal made without one.
+ */
+const heldFee = (txp): bigint => {
+  const fee = BigInt(txp.fee || 0);
+  const reserve = Number.isSafeInteger(txp.feeReserve) ? BigInt(txp.feeReserve) : 0n;
+  return reserve > fee ? reserve : fee;
+};
+
+/**
  * What a proposal sends, exactly, from its outputs: they keep the amounts as given (token amounts as digit
  * strings), while the proposal's own amount is a JavaScript number that rounds anything past 2^53.
  */
 const outputsTotal = (txp): bigint => (txp.outputs || []).reduce((sum: bigint, o) => sum + exactUnits(o.amount, 'locked amount'), 0n);
+
+export interface TrxTokenOpts {
+  address: string;
+  symbol: string;
+  decimals: number;
+  name?: string;
+}
+
+/**
+ * A TRC-20 token BWS supports (subscribes to confirmations of, and pushes), by its exact Base58 address:
+ * Constants.TRX_TOKEN_OPTS, then config.trx.supportedTokens. Undefined for any other token.
+ */
+export function trxTokenOpts(tokenAddress: unknown): TrxTokenOpts | undefined {
+  if (typeof tokenAddress !== 'string') return undefined;
+  const known = Common.Constants.TRX_TOKEN_OPTS?.[tokenAddress];
+  if (known) return known;
+  const configured = (config as any).trx?.supportedTokens;
+  if (!Array.isArray(configured)) return undefined;
+  return configured.find(t => t?.address === tokenAddress && isConfiguredToken(t));
+}
+
+const isConfiguredToken = (t): t is TrxTokenOpts =>
+  Validation.validateAddress('trx', 'mainnet', t.address) && typeof t.symbol === 'string' && !!t.symbol &&
+  Number.isSafeInteger(t.decimals) && t.decimals >= 0 && t.decimals <= 77;
 
 /**
  * TRON native single-signature transfers (TransferContract only).
@@ -115,8 +153,9 @@ export class TrxChain implements IChain {
     return true;
   }
 
-  notifyConfirmations() {
-    return false;
+  /** Livenet only, like BTC and ETH: bitcore-node's TRX producer signals each solidified block with its txids. */
+  notifyConfirmations(network: string) {
+    return network === 'livenet';
   }
 
   getSizeSafetyMargin() {
@@ -157,8 +196,23 @@ export class TrxChain implements IChain {
     return null;
   }
 
-  onTx(_tx) {
-    return null;
+  /**
+   * A transfer to a wallet address, as bitcore-node signals it (one event per transfer): the incoming payment
+   * to notify, or null for an event that is not one. Native amounts are sun, a safe whole number; TRC-20
+   * amounts are exact decimal strings of base units, never numbers, which may already be rounded.
+   */
+  onTx(tx) {
+    if (typeof tx?.txid !== 'string' || !TXID_HEX.test(tx.txid)) return null;
+    const network = tx.network || 'mainnet';
+    if (typeof tx.to !== 'string' || !Validation.validateAddress('trx', network, tx.to)) return null;
+    const { tokenAddress, value } = tx;
+    if (tokenAddress !== undefined) {
+      if (typeof tokenAddress !== 'string' || !Validation.validateAddress('trx', network, tokenAddress)) return null;
+      if (typeof value !== 'string' || Utils.Trx.parseTokenAmount(value) === undefined) return null;
+    } else if (!Number.isSafeInteger(value) || value <= 0) {
+      return null;
+    }
+    return { txid: tx.txid, out: { address: tx.to, amount: value, tokenAddress } };
   }
 
   /**
@@ -200,7 +254,7 @@ export class TrxChain implements IChain {
             const balance = exactSun(bcBalance?.balance, 'balance');
             const confirmed = exactSun(bcBalance?.confirmed, 'confirmed balance');
             // A token proposal holds TRX only for its fee; its amount is held in the token's own balance
-            const locked = exactSun(sumBig(live.flatMap(txp => (isTokenTransfer(txp) ? [txp.fee] : [txp.amount, txp.fee]))), 'locked amount');
+            const locked = exactSun(sumBig(live.flatMap(txp => (isTokenTransfer(txp) ? [txp.fee] : [txp.amount, heldFee(txp)]))), 'locked amount');
             result = {
               totalAmount: balance,
               totalConfirmedAmount: confirmed,
@@ -267,9 +321,10 @@ export class TrxChain implements IChain {
           };
           const bytes = this.bandwidth(sizing);
           const res = await this.resources(server, wallet, from, to);
+          // The no-quota reserve: bandwidth that would make it free now may be gone by broadcast
           const fee = to
-            ? this.feeFor(params, res, bytes, res.recipientActivated)
-            : Math.max(this.feeFor(params, res, bytes, true), this.feeFor(params, res, bytes, false));
+            ? this.noQuotaFee(params, bytes, res.recipientActivated)
+            : Math.max(this.noQuotaFee(params, bytes, true), this.noQuotaFee(params, bytes, false));
           return cb(null, { utxosBelowFee: 0, amountBelowFee: 0, amount: Math.max(0, available - fee), fee });
         } catch (err) {
           return cb(err);
@@ -298,8 +353,36 @@ export class TrxChain implements IChain {
    */
   async getTxCreateFields(server, wallet, opts) {
     const fields = await this.taposFields(server, wallet);
-    if (!isTokenTransfer(opts)) return fields;
-    return { ...fields, ...(await this.tokenTransferFields(server, wallet, opts, fields)) };
+    if (isTokenTransfer(opts)) return { ...fields, ...(await this.tokenTransferFields(server, wallet, opts, fields)) };
+    if (!Array.isArray(opts?.outputs)) return fields;
+    return { ...fields, ...(await this.nativeFeeFields(server, wallet, opts, fields)) };
+  }
+
+  /**
+   * A native transfer's fee, what it is expected to burn with the bandwidth it can use now, and its fee
+   * reserve, the most it can burn if none is left by broadcast (feeReserve): funds checks, pending holds and
+   * send max use the reserve, so a quota spent meanwhile cannot leave the transfer short.
+   */
+  private async nativeFeeFields(server, wallet, opts, tapos) {
+    const to = opts.outputs[0]?.toAddress;
+    const params = await this.chainParameters(server, wallet.chain, wallet.network);
+    const res = await this.resources(server, wallet, opts.from, to);
+    const bytes = this.bandwidth({ ...tapos, from: opts.from, outputs: opts.outputs });
+    return {
+      fee: this.feeFor(params, res, bytes, res.recipientActivated),
+      feeReserve: this.noQuotaFee(params, bytes, res.recipientActivated)
+    };
+  }
+
+  /**
+   * What a native transfer burns with no bandwidth quota at all: all of its bandwidth, or for an unactivated
+   * recipient the account creation plus the creation fee that staked bandwidth could otherwise have covered.
+   */
+  private noQuotaFee(params, bytes: number, recipientActivated: boolean): number {
+    if (!recipientActivated) {
+      return exactSun(BigInt(params.createNewAccountFeeInSystemContract) + BigInt(params.createAccountFee), 'fee');
+    }
+    return exactSun(BigInt(bytes) * BigInt(params.transactionFee), 'fee');
   }
 
   /**
@@ -411,6 +494,10 @@ export class TrxChain implements IChain {
       if (!Number.isSafeInteger(opts.fee) || opts.fee <= 0 || !Number.isSafeInteger(opts.feeLimit)) {
         throw new ClientError('TRC-20 fee is quoted when the proposal is created');
       }
+      return { fee: opts.fee };
+    }
+    // Quoted with its reserve when the proposal's fields were made (getTxCreateFields)
+    if (Number.isSafeInteger(opts.feeReserve) && Number.isSafeInteger(opts.fee)) {
       return { fee: opts.fee };
     }
     const to = opts.outputs?.[0]?.toAddress;
@@ -573,7 +660,7 @@ export class TrxChain implements IChain {
     }
     server.getBalance({ wallet }, (err, balance) => {
       if (err) return cb(err);
-      const needed = txp.getTotalAmountBigInt() + BigInt(txp.fee || 0);
+      const needed = txp.getTotalAmountBigInt() + heldFee(txp);
       if (BigInt(balance.totalAmount) < needed) return cb(Errors.INSUFFICIENT_FUNDS);
       if (BigInt(balance.availableAmount) < needed) return cb(Errors.LOCKED_FUNDS);
       return cb(this.checkTx(server, txp));

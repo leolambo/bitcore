@@ -779,7 +779,8 @@ export class V8 {
     });
 
     blockSocket.on('block', data => {
-      return callbacks.onBlock(data.hash);
+      // The whole event too: TRX blocks carry the txids to confirm
+      return callbacks.onBlock(data.hash, data);
     });
 
     walletsSocket.on('connect', () => {

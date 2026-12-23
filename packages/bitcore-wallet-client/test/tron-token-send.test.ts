@@ -157,6 +157,9 @@ describe('TRX TRC-20 send', function() {
     const { txp: broadcasted } = await client.broadcastTxProposal(signed);
     blockchainExplorerMock.lastBroadcasted.should.deep.equal([signedTx]);
     broadcasted.status.should.equal('broadcasted');
+    // The sender's confirmation subscription holds the exact token amount, not a rounded number
+    const sub = await db.collection('tx_confirmation_subs').findOne({ txid: signed.txid });
+    sub.should.include({ amount: AMOUNT, tokenAddress: TOKEN, isCreator: true, isActive: true });
     const released = await balances(client);
     released.token.should.include({ lockedAmount: '0', availableAmount: TOKEN_BALANCE });
     released.trx.should.include({ lockedAmount: 0, availableAmount: TRX_BALANCE });

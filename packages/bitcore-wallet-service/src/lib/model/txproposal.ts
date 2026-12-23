@@ -120,6 +120,8 @@ export interface ITxProposal<NumberType = number> {
   timestamp?: number;
   // TRX TRC-20: signed fee_limit, the most sun the transfer's Energy may burn
   feeLimit?: number;
+  // TRX native: the most sun the transfer can burn with no bandwidth quota left; what funds checks hold
+  feeReserve?: number;
 
   // Non-persistent fields - populated on fetch
   creatorName: string;
@@ -223,6 +225,8 @@ export class TxProposal<NumberType = number> implements ITxProposal<NumberType> 
   timestamp?: number;
   // TRX TRC-20: signed fee_limit, the most sun the transfer's Energy may burn
   feeLimit?: number;
+  // TRX native: the most sun the transfer can burn with no bandwidth quota left; what funds checks hold
+  feeReserve?: number;
 
   // Non-persistent fields - populated on fetch
   creatorName: string;
@@ -358,6 +362,7 @@ export class TxProposal<NumberType = number> implements ITxProposal<NumberType> 
     x.expiration = opts.expiration;
     x.timestamp = opts.timestamp;
     x.feeLimit = opts.feeLimit;
+    x.feeReserve = opts.feeReserve;
     x.decimals = opts.decimals;
     x.priorityFee = opts.priorityFee;
 
@@ -464,6 +469,7 @@ export class TxProposal<NumberType = number> implements ITxProposal<NumberType> 
     x.expiration = obj.expiration;
     x.timestamp = obj.timestamp;
     x.feeLimit = obj.feeLimit;
+    x.feeReserve = obj.feeReserve;
 
     if (x.status == 'broadcasted') {
       x.raw = obj.raw;
