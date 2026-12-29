@@ -265,6 +265,8 @@ export class Credentials {
         chainPath = '3';
       } else if (chain == 'ltc') {
         chainPath = '2';
+      } else if (chain == 'trx') {
+        chainPath = '195';
       } else if (chain == 'sol') {
         chainPath = '501';
       } else {

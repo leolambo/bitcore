@@ -1,3 +1,4 @@
+import { ClientError } from 'src/lib/errors/clienterror';
 import { ITxProposal, IWallet, TxProposal } from 'src/lib/model';
 import { WalletService } from 'src/lib/server';
 
@@ -8,6 +9,20 @@ export interface INotificationData {
     tokenAddress?: any;
   };
   txid: any;
+}
+
+/**
+ * How a transaction history's amounts are read and added up, for chains whose amounts JavaScript numbers cannot
+ * hold. Without one, history amounts are numbers, as they always were.
+ */
+export interface IHistoryAmounts {
+  /** Throws for a row whose satoshis this policy cannot read exactly */
+  check(tx: { txid: string; satoshis: unknown }): void;
+  /** |satoshis| */
+  abs(satoshis: any): number | string;
+  /** The sum of a transaction's output amounts */
+  sum(amounts: Array<number | string>): number | string;
+  isDust(amount: any, dustThreshold: number): boolean;
 }
 
 export interface IChain {
@@ -39,11 +54,17 @@ export interface IChain {
   checkTxUTXOs(server: WalletService, txp: ITxProposal, opts: { noCashAddr: boolean } & any, cb);
   selectTxInputs(server: WalletService, txp: ITxProposal, wallet: IWallet, opts: { utxosToExclude: any[] } & any, cb);
   checkUtxos(opts: { fee: number; inputs: any[] });
-  checkValidTxAmount(output): boolean;
+  checkValidTxAmount(output, opts?: { tokenAddress?: string }): boolean;
   isUTXOChain(): boolean;
   isSingleAddress(): boolean;
   supportsMultisig(): boolean;
   supportsThresholdsig(): boolean;
+  /** Error to return when the chain has no explorer configured. Chains without it keep the generic error. */
+  getMissingExplorerError?(): ClientError | undefined;
+  /** The amount policy for a history of this chain (opts.tokenAddress: a token's history). None: numbers. */
+  getHistoryAmounts?(opts: { tokenAddress?: string }): IHistoryAmounts | undefined;
+  /** Chain-specific fields fixed at proposal creation and signed, e.g. TRON's reference block. */
+  getTxCreateFields?(server: WalletService, wallet: IWallet, opts: any): Promise<Record<string, unknown>>;
   notifyConfirmations(network: string): boolean;
   addSignaturesToBitcoreTx(
     tx: string,

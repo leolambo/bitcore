@@ -15,6 +15,7 @@ import { LtcChain } from './ltc';
 import { MaticChain } from './matic';
 import { OpChain } from './op';
 import { SolChain } from './sol';
+import { TrxChain } from './trx';
 import { XrpChain } from './xrp';
 
 const Constants = Common.Constants;
@@ -32,7 +33,8 @@ const chains: { [chain: string]: IChain } = {
   XRP: new XrpChain(),
   DOGE: new DogeChain(),
   LTC: new LtcChain(),
-  SOL: new SolChain()
+  SOL: new SolChain(),
+  TRX: new TrxChain()
 };
 
 class ChainProxy {
@@ -133,8 +135,9 @@ class ChainProxy {
     return this.get(chain).checkUtxos(opts);
   }
 
-  checkValidTxAmount(chain: string, output): boolean {
-    return this.get(chain).checkValidTxAmount(output);
+  /** opts: the proposal's options, e.g. tokenAddress for a token amount on chains whose token amounts differ */
+  checkValidTxAmount(chain: string, output, opts?): boolean {
+    return this.get(chain).checkValidTxAmount(output, opts);
   }
 
   isUTXOChain(chain: string): boolean {
@@ -155,6 +158,19 @@ class ChainProxy {
 
   supportsThresholdsig(chain: string): boolean {
     return this.get(chain).supportsThresholdsig();
+  }
+
+  getMissingExplorerError(chain: string) {
+    return this.get(chain).getMissingExplorerError?.();
+  }
+
+  /** The chain's amount policy for a (token) history, if it has one; otherwise amounts are numbers. */
+  getHistoryAmounts(chain: string, opts: { tokenAddress?: string }) {
+    return this.get(chain)?.getHistoryAmounts?.(opts);
+  }
+
+  async getTxCreateFields(server: WalletService, wallet: IWallet, opts): Promise<Record<string, unknown>> {
+    return (await this.get(wallet.chain).getTxCreateFields?.(server, wallet, opts)) || {};
   }
 
   addSignaturesToBitcoreTx(chain, tx, inputs, inputPaths, signatures, xpub, signingMethod) {

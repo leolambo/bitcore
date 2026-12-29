@@ -272,6 +272,14 @@ export const Defaults = {
         defaultValue: 5000
       }
     ],
+    // TRX has no fee market: the one level reports the explorer's bandwidth burn rate (sun per kB) for
+    // clients that read fee levels. No defaultValue: without a current rate, fee levels fail instead.
+    trx: [
+      {
+        name: 'normal',
+        nbBlocks: 1
+      }
+    ],
   },
 
   // How many levels to fallback to if the value returned by the network for a given nbBlocks is -1
@@ -315,7 +323,8 @@ export const Defaults = {
   // Cache time for blockchain height (in ms)
   BLOCKHEIGHT_CACHE_TIME: {
     default: 30 * 60 * 1000, // this is erased on 'new block' notifications so, 30m seems fine
-    sol: 5 * 1000 // 5 seconds - Solana needs to maintain the freshes blockheight to land txs consistently
+    sol: 5 * 1000, // 5 seconds - Solana needs to maintain the freshes blockheight to land txs consistently
+    trx: 3 * 1000 // one TRON block: proposals reference the tip and expire TRX_TX_EXPIRATION_MS after it
   },
   // Cache time fee levels (in ms)
   FEE_LEVEL_CACHE_DURATION: 6 * 60 * 1000,
@@ -448,6 +457,10 @@ export const Defaults = {
 
   // XRP has a non-refundable mininum activation fee / balance
   MIN_XRP_BALANCE: 1000000,
+
+  // How long after its reference block a TRX transaction stays valid. TRON nodes default to 60s
+  // (the protocol allows up to 24h); this is not a product commitment and may be tuned.
+  TRX_TX_EXPIRATION_MS: 60 * 1000,
 
   // SOL has a non-refundable rent fee / balance
   MIN_SOL_BALANCE: 1002240,

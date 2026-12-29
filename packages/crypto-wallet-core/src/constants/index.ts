@@ -9,6 +9,7 @@ import {
   MULTISIG_CHAINS,
   RIPPLE_CHAINS,
   SVM_CHAINS,
+  TRON_CHAINS,
   UTXO_CHAINS,
 } from './chains';
 import { FEE_MINIMUMS } from './feeMinimums';
@@ -21,6 +22,7 @@ export const Constants = {
   EVM_CHAINS,
   SVM_CHAINS,
   RIPPLE_CHAINS,
+  TRON_CHAINS,
   SCRIPT_TYPES,
   CHAINS,
   MULTISIG_CHAINS,
@@ -31,6 +33,7 @@ export const Constants = {
   OP_TOKEN_OPTS: opts.OP_TOKEN_OPTS,
   ARC_TOKEN_OPTS: opts.ARC_TOKEN_OPTS,
   SOL_TOKEN_OPTS: opts.SOL_TOKEN_OPTS,
+  TRX_TOKEN_OPTS: opts.TRX_TOKEN_OPTS,
   UNITS,
   FEE_MINIMUMS,
   EVM_CHAIN_ID_TO_CHAIN,
