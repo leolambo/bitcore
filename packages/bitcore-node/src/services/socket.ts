@@ -31,6 +31,19 @@ function personalWalletRooms(wallets: { pubKey: string }[]): Map<string, string>
   return rooms;
 }
 
+// Chains whose recent events are replayed to a subscriber that joins: TRX, whose notification producer
+// signals each solidified block once, so a wallet service that was reconnecting would otherwise miss it.
+const REPLAY_CHAINS = new Set(['TRX']);
+// Events live five minutes in their collection (EventModel's TTL index); no replay reaches further back
+const REPLAY_WINDOW_MS = 5 * 60 * 1000;
+const REPLAY_MAX_EVENTS = 1000;
+
+/** The chain and network of a room such as /TRX/mainnet/wallets */
+function roomChainNetwork(chainNetwork: string): { chain: string; network: string } | undefined {
+  const [, chain, network] = chainNetwork.split('/');
+  return chain && network ? { chain, network } : undefined;
+}
+
 function SanitizeWallet(x: { wallets?: ObjectID[] }) {
   const sanitized: any = Object.assign({}, x, { wallets: new Array<ObjectID>() });
   if (sanitized.wallets && sanitized.wallets.length > 0) {
@@ -94,6 +107,7 @@ export class SocketService {
             case 'wallets':
               if (payload && bwsKeys.includes(payload.pubKey) && this.validateRequest(payload)) {
                 socket.join(room);
+                this.replayRecent(socket, chainNetwork, 'tx');
               } else {
                 socket.emit('failure', { message: 'Authentication failed' });
               }
@@ -106,6 +120,9 @@ export class SocketService {
               }
               break;
             case 'inv':
+              socket.join(room);
+              this.replayRecent(socket, chainNetwork, 'block');
+              break;
             case 'address':
               socket.join(room);
               break;
@@ -123,6 +140,46 @@ export class SocketService {
     this.eventService.txEvent.removeAllListeners();
     this.eventService.blockEvent.removeAllListeners();
     this.eventService.addressCoinEvent.removeAllListeners();
+  }
+
+  /**
+   * Sends a subscriber that just joined, and only it, the chain's events of the last few minutes, oldest first,
+   * as they went out live: TRX transfer events per wallet to an authenticated wallets join, solidified blocks
+   * (marked replayed) to an inv join. Subscribers already dedupe what they had (by transfer, and by atomically
+   * deactivated confirmation subs). Bounded by the events' lifetime and REPLAY_MAX_EVENTS; best effort.
+   */
+  async replayRecent(socket: SocketIO.Socket, chainNetwork: string, type: 'tx' | 'block') {
+    const scope = roomChainNetwork(chainNetwork);
+    if (!scope || !REPLAY_CHAINS.has(scope.chain)) return;
+    try {
+      const recent = await this.eventModel.collection
+        .find({
+          type,
+          emitTime: { $gte: new Date(Date.now() - REPLAY_WINDOW_MS) },
+          'payload.chain': scope.chain,
+          'payload.network': scope.network
+        })
+        .sort({ emitTime: 1 })
+        .limit(REPLAY_MAX_EVENTS)
+        .toArray();
+      for (const event of recent) {
+        const payload: any = event.payload;
+        if (type === 'block') {
+          socket.emit('block', { ...payload, replayed: true });
+          continue;
+        }
+        if (!payload?.wallets?.length) continue;
+        const objectIds = payload.wallets.map(w => new ObjectID(w));
+        const wallets = await WalletStorage.collection.find({ _id: { $in: objectIds } }).toArray();
+        // In the event's wallet order, as the live fanout
+        for (const id of objectIds) {
+          const wallet = wallets.find(w => w._id && id.equals(w._id));
+          if (wallet) socket.emit('tx', { pubKey: wallet.pubKey, tx: payload });
+        }
+      }
+    } catch (err: any) {
+      logger.error(`Could not replay recent ${scope.chain} ${scope.network} ${type} events: ${err?.message || err}`);
+    }
   }
 
   async wireup() {

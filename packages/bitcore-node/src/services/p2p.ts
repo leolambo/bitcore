@@ -70,11 +70,14 @@ export class P2pManager {
     for (const chainNetwork of Config.chainNetworks()) {
       const { chain, network } = chainNetwork;
       const chainConfig = Config.chainConfig(chainNetwork);
-      if ((chainConfig.chainSource && chainConfig.chainSource !== 'p2p') || chainConfig.disabled) {
+      const Worker = this.workerClasses[chain]?.[network];
+      // A chain read from an external source has no P2P worker, unless its module registered one meant to run beside it
+      const external = !!chainConfig.chainSource && chainConfig.chainSource !== 'p2p';
+      if ((external && !(Worker as any)?.runsWithExternalSource) || chainConfig.disabled) {
         continue;
       }
       logger.info(`Starting P2P worker ${chain}:${network}`);
-      const p2pWorker = new this.workerClasses[chain][network]({
+      const p2pWorker = new Worker({
         chain,
         network,
         chainConfig
